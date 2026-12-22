@@ -20,7 +20,7 @@ wall=np.frombuffer(base64.b64decode(masks[0]["data"]),np.uint8).reshape(h,w)
 assert not wall[:24].any(),"ceiling was allowed back into the wall material mask"
 assert wall[30:55].any() and masks[1] is not None
 floor=np.frombuffer(base64.b64decode(masks[1]["data"]),np.uint8).reshape(h,w)
-assert floor[75,80],"a reflected-window semantic hole must not cut a validated floor"
+assert not floor[75,80],"surface output must retain actual semantic evidence"
 bad,accepted,quality=semantic_surface_masks(np.zeros((h,w),np.uint8),[surfaces[1]],guard)
 assert accepted==0 and bad==[None] and quality[0]["reason"]=="semantic-disagreement"
 print("V7 P0 surface validation: ceiling exclusion persists and ambiguous planes require correction.")

@@ -156,8 +156,10 @@ def semantic_surface_masks(labels,surfaces,guard,ceiling=None):
         confidence=round(float(min(1.0,.55*agreement+.45*coverage)),4)
         if agreement<.34 or coverage<.18:
             out.append(None);quality.append({"accepted":False,"reason":"semantic-disagreement","agreement":round(float(agreement),4),"coverage":round(float(coverage),4),"confidence":confidence});continue
-        # Semantic labels validate class; geometry stays continuous and instance masks cut real objects.
-        accepted+=1;out.append(raster(plane.astype(np.uint8)*255));quality.append({"accepted":True,"agreement":round(float(agreement),4),"coverage":round(float(coverage),4),"confidence":confidence,"maskSource":"validated-geometry"})
+        evidence=(semantic&plane).astype(np.uint8)*255
+        evidence=cv2.morphologyEx(evidence,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+        evidence[guard>127]=0
+        accepted+=1;out.append(raster(evidence));quality.append({"accepted":True,"agreement":round(float(agreement),4),"coverage":round(float(coverage),4),"confidence":confidence,"maskSource":"semantic-evidence"})
     return out,accepted,quality
 def semantic_ceiling_mask(labels):
     """Return a conservative global exclusion for the ceiling.
