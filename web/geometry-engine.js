@@ -51,5 +51,13 @@ function calibrate(surfaces,segments=[],inside=(p,poly)=>{let b=false;for(let i=
  // Both walls have the same V and the floor shares their horizontal axes.
  return {applied:true,horizon,vanishingPoints:[atH(l),atH(r)],lineSupport:[L?.count||0,R?.count||0],estimated:!L||!R};
 }
-g.WSGeometry={calibrate,hough,fitAxisVP};
+function sceneGraph(surfaces,segments=[]){
+ const vertices=[],edges=[],planes=[];
+ const vertex=p=>{let hit=-1,d=.006;for(let i=0;i<vertices.length;i++){let q=vertices[i],n=Math.hypot(q[0]-p[0],q[1]-p[1]);if(n<d){d=n;hit=i}}if(hit>=0)return hit;vertices.push(p.slice());return vertices.length-1};
+ for(let i=0;i<surfaces.length;i++){let poly=surfaces[i].poly;if(!Array.isArray(poly)||poly.length<3)continue;let ids=poly.map(vertex);planes.push({surface:i,vertices:ids});for(let j=0;j<ids.length;j++){let a=ids[j],b=ids[(j+1)%ids.length],edge=edges.find(e=>(e.a===a&&e.b===b)||(e.a===b&&e.b===a));if(edge)edge.planes.push(i);else edges.push({a,b,planes:[i]})}}
+ const direction=segments.filter(s=>Array.isArray(s)&&s.length===4).map(s=>{let x=s[2]-s[0],y=s[3]-s[1],n=Math.hypot(x,y)||1;return [x/n,y/n]}).filter(d=>Math.abs(d[0])>.25);
+ const horizon=direction.length?direction.reduce((v,d)=>v+d[1]/d[0],0)/direction.length:null;
+ return {vertices,edges,planes,adjacency:edges.filter(e=>e.planes.length>1),camera:{horizon,orientation:horizon==null?"unknown":horizon>0?"tilt-up":"tilt-down"}};
+}
+g.WSGeometry={calibrate,hough,fitAxisVP,sceneGraph};
 })(globalThis);
