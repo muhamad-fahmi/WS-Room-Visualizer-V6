@@ -93,6 +93,11 @@ function selectInitial(){selected=Math.max(0,room.surfaces.findIndex(s=>s.type==
 function closeModal(id){if($(id).open)$(id).close()}
 
 function getProduct(id){return products.find(p=>p.id===id)}
+function normalizeSetting(s){
+ let setting=s?.setting;if(!setting)return null;let product=getProduct(setting.product);if(!product){s.setting=null;return null}
+ let fallback=defaultSetting(product,s),size=Array.isArray(setting.size)&&setting.size.length===2&&setting.size.every(v=>Number.isFinite(Number(v))&&Number(v)>0)?setting.size.map(Number):fallback.size;
+ return s.setting={...fallback,...setting,size,grout:Number.isFinite(Number(setting.grout))?Number(setting.grout):fallback.grout,rotation:Number.isFinite(Number(setting.rotation))?Number(setting.rotation):fallback.rotation,scale:Number.isFinite(Number(setting.scale))&&Number(setting.scale)>0?Number(setting.scale):fallback.scale,groutColor:/^#[0-9a-f]{6}$/i.test(setting.groutColor||"")?setting.groutColor:fallback.groutColor};
+}
 function toast(s){const t=$("toast");t.textContent=s;t.classList.add("show");clearTimeout(t._timer);t._timer=setTimeout(()=>t.classList.remove("show"),3000)}
 function loadImg(src){return new Promise((resolve,reject)=>{let i=new Image();i.onload=()=>resolve(i);i.onerror=reject;i.src=src})}
 function extract(i,crop){const c=makeCanvas(W,H);let w=i.naturalWidth/2,h=i.naturalHeight/2;c.getContext("2d").drawImage(i,crop[0]*w,crop[1]*h,w,h,0,0,W,H);return c}
@@ -164,7 +169,7 @@ function hex(c){return [parseInt(c.slice(1,3),16),parseInt(c.slice(3,5),16),pars
 function render(){
  if(!room||!original)return;let data=new Uint8ClampedArray(original.data),w=canvas.width,h=canvas.height;
  for(let s of room.surfaces){
- if(!s.setting)continue;let p=getProduct(s.setting.product);if(!p)continue;const set=s.setting, t=p.tex, cache=s.cache||(s.cache=newCache(s));if(!cache)continue;
+  let set=normalizeSetting(s);if(!set)continue;let p=getProduct(set.product);if(!p)continue;const t=p.tex, cache=s.cache||(s.cache=newCache(s));if(!cache)continue;
  let tw=set.size[0]/100*set.scale/100,th=set.size[1]/100*set.scale/100,ang=rad(set.rotation+(set.layout==="diagonal"?45:0)),co=Math.cos(ang),si=Math.sin(ang),g=set.grout/1000,gr=hex(set.groutColor),mw=s.meters[0],mh=s.meters[1];
  for(let k=0;k<cache.ids.length;k++){
  let u=cache.uv[k*2]*mw,v=cache.uv[k*2+1]*mh;if(!Number.isFinite(u)||!Number.isFinite(v)||Math.abs(u)>300||Math.abs(v)>300)continue;let x=u*co+v*si,y=-u*si+v*co,row=Math.floor(y/th);if(set.layout==="brick")x+=mod(row,2)*tw*.5;let col=Math.floor(x/tw),fx=mod(x,tw)/tw,fy=mod(y,th)/th;
@@ -209,7 +214,7 @@ function renderProducts(){
  for(let p of matched){const b=document.createElement("button");b.className="product-card"+(currentSurface()?.setting?.product===p.id?" selected":"");b.setAttribute("aria-label",p.name);let c=makeCanvas(256,176);c.getContext("2d").drawImage(p.swatch,0,0,256,256,0,0,256,176);b.append(c);let info=document.createElement("div");info.className="product-info";let nm=document.createElement("strong");nm.textContent=p.name;let d=document.createElement("small");d.textContent=p.finish+" · "+p.size.join("×")+" cm";info.append(nm,d);b.append(info);b.onclick=()=>{let s=currentSurface();if(!s){toast("Tandai permukaan terlebih dahulu.");setEdit(true);startDraw("surface");return}if(selectedSurfaces().some(t=>t.requiresCalibration)){toast("Batas bidang belum cukup yakin. Pilih Edit mask lalu gambar ulang bidangnya.");setEdit(true);startDraw("replace");return}snapshot();for(let t of selectedSurfaces())t.setting=defaultSetting(p,t);setView("render");syncAll();schedule()};list.append(b)}
 }
 function syncSettings(){
- let set=currentSurface()?.setting,p=getProduct(set?.product),disabled=!set;$("activeProduct").textContent=p?p.name:"Belum dipilih";for(let id of ["tileSize","layout","grout","groutColor","rotate","scale","removeMaterial"])$(id).disabled=disabled;
+ let set=normalizeSetting(currentSurface()),p=getProduct(set?.product),disabled=!set;$("activeProduct").textContent=p?p.name:"Belum dipilih";for(let id of ["tileSize","layout","grout","groutColor","rotate","scale","removeMaterial"])$(id).disabled=disabled;
  if(set){$("tileSize").value=set.size.join(",");if(!$("tileSize").value)$("tileSize").value="60,60";$("layout").value=set.layout;$("grout").value=set.grout;$("groutLabel").textContent=set.grout+" mm";$("groutColor").value=set.groutColor;$("rotate").textContent=set.rotation+"°";$("scale").value=set.scale;$("scaleLabel").textContent=set.scale+"%"}
 }
 function syncCalibration(){let s=currentSurface(),disabled=!s;$("calibrationPanel").hidden=disabled;if(disabled)return;let b=s.calibration||{left:0,right:0};$("boundaryLeft").value=b.left;$("boundaryRight").value=b.right;$("boundaryLeftLabel").textContent=b.left+"%";$("boundaryRightLabel").textContent=b.right+"%";$("traceBoundary").disabled=$("calibratePerspective").disabled=$("resetBoundary").disabled=$("showMask").disabled=false;}
