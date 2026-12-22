@@ -170,6 +170,15 @@ def semantic_ceiling_mask(labels):
     if area<.018 or area>.62:return None
     raw=cv2.morphologyEx(raw,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
     return raw
+def surface_ownership(surfaces,masks,guard,ceiling):
+    """Assign every editable pixel to one surface ID or to protected background."""
+    h,w=guard.shape;owner=np.zeros((h,w),np.uint8);final=[]
+    for index,s in enumerate(surfaces):
+        raw=decode_raster(masks[index],h,w)>127 if index<len(masks) and masks[index] else polygon_mask(s["poly"],h,w)>127
+        if s.get("type")=="wall" and ceiling is not None:raw&=ceiling<128
+        editable=raw&(guard<128)&(owner==0)
+        owner[editable]=index+1;final.append(raster(editable.astype(np.uint8)*255))
+    return raster(owner),final
 def geometric_ceiling_mask(rgb):
     """Infer the broad ceiling exclusion from a long architectural seam.
     Semantic models frequently confuse a white ceiling and white wall. In a
@@ -364,7 +373,9 @@ def analyze(image,surfaces,base):
     if stats["models"].get("semantic"):
         try:surface_masks,stats["semanticSurfaces"],stats["surfaceQuality"]=semantic_surface_masks(labels,[{**s,"poly":polys[i]} for i,s in enumerate(surfaces)],guard,ceiling_mask)
         except Exception:pass
-    return {"ok":True,"guard":raster(guard),"authority":raster(authority),"objects":objects,"lines":lines,"polygons":polys,"surfaceMasks":surface_masks,"ceilingMask":raster(ceiling_mask) if ceiling_mask is not None else None,"stats":stats}
+    ownership,material_masks=surface_ownership([{**s,"poly":polys[i]} for i,s in enumerate(surfaces)],surface_masks,guard,ceiling_mask)
+    stats["ownershipPixels"]=[int(np.count_nonzero(decode_raster(mask,h,w))) for mask in material_masks]
+    return {"ok":True,"guard":raster(guard),"authority":raster(authority),"objects":objects,"lines":lines,"polygons":polys,"surfaceMasks":material_masks,"surfaceOwnership":ownership,"ceilingMask":raster(ceiling_mask) if ceiling_mask is not None else None,"stats":stats}
 def read_image(data):
     if not isinstance(data,str) or not data.startswith("data:image/jpeg;base64,"):raise ValueError("Expected JPEG data URL")
     b=base64.b64decode(data.split(",",1)[1],validate=True)
