@@ -228,6 +228,25 @@ def fit_planes(depth,surfaces,guard):
             keep=new
         result.append({"type":s["type"],"accepted":bool(keep.mean()>.65),"inliers":round(float(keep.mean()),3),"medianResidual":round(float(np.median(res)),4),"coefficients":[round(float(c),5) for c in coef]})
     return result
+def discover_planes(labels,depth,guard,lines):
+    """Build variable-count plane instances from semantic regions and depth."""
+    h,w=labels.shape;items=[]
+    for kind,klass in (("wall",0),("floor",3)):
+        count,regions=cv2.connectedComponents((labels==klass).astype(np.uint8),connectivity=8)
+        for region in range(1,count):
+            visible=(regions==region)&(guard<128)
+            if visible.sum()<max(300,int(h*w*.006)):continue
+            ys,xs=np.where(visible);points=np.column_stack([xs/w,ys/h]).astype(np.float32)
+            hull=cv2.convexHull(points).reshape(-1,2);epsilon=.012*cv2.arcLength(hull.reshape(-1,1,2),True);poly=cv2.approxPolyDP(hull.reshape(-1,1,2),epsilon,True).reshape(-1,2).tolist()
+            if len(poly)<3:continue
+            rect=cv2.minAreaRect(points);quad=cv2.boxPoints(rect).tolist()
+            sample=np.flatnonzero(visible.ravel())[::max(1,visible.sum()//8000)];yy,xx=np.unravel_index(sample,(h,w));A=np.column_stack([xx/w,yy/h,np.ones(len(sample))]);z=depth.ravel()[sample];coef=np.linalg.lstsq(A,z,rcond=None)[0];res=np.abs(A@coef-z);inliers=res<max(.025,3*np.median(res));confidence=float(inliers.mean())*min(1.,visible.sum()/(h*w*.12))
+            items.append({"id":f"{kind}-{len(items)+1}","type":kind,"mask":raster(visible.astype(np.uint8)*255),"poly":[[round(float(a),5),round(float(b),5)] for a,b in poly],"quad":[[round(float(a),5),round(float(b),5)] for a,b in quad],"plane":[round(float(v),6) for v in coef],"normal":[round(float(v),6) for v in (-coef[0],-coef[1],1)],"confidence":round(confidence,4),"residual":round(float(np.median(res)),5),"uv":"projective","neighbors":[]})
+    for i,a in enumerate(items):
+        am=decode_raster(a["mask"],h,w)>127;edge=cv2.dilate(am.astype(np.uint8),np.ones((7,7),np.uint8))>0
+        for j,b in enumerate(items):
+            if i!=j and np.any(edge&(decode_raster(b["mask"],h,w)>127)):a["neighbors"].append(b["id"])
+    return items
 def depth_geometry(surfaces,fits):
     """Relative inverse-depth planes meet along projected straight edges.
     Gate the inferred junction by residual, separation, and proximity to RGB geometry.
@@ -385,7 +404,9 @@ def analyze(image,surfaces,base):
     ownership,material_masks=surface_ownership([{**s,"poly":polys[i]} for i,s in enumerate(surfaces)],surface_masks,guard,ceiling_mask)
     stats["ownershipPixels"]=[int(np.count_nonzero(decode_raster(mask,h,w))) for mask in material_masks]
     stats["acceptedPlanes"]=sum(mask is not None for mask in surface_masks);stats["renderedPlanes"]=sum(pixel>0 for pixel in stats["ownershipPixels"]);stats["fallback"]=not all(stats["models"].values())
-    return {"ok":True,"guard":raster(guard),"authority":raster(authority),"objects":objects,"lines":lines,"polygons":polys,"surfaceMasks":material_masks,"surfaceOwnership":ownership,"ceilingMask":raster(ceiling_mask) if ceiling_mask is not None else None,"stats":stats}
+    planes=discover_planes(labels,depth,guard,lines) if stats["models"].get("semantic") and stats["models"].get("depth") else []
+    stats["discoveredPlanes"]=len(planes);stats["planeDiscoveryFallback"]=not bool(planes)
+    return {"ok":True,"guard":raster(guard),"authority":raster(authority),"objects":objects,"lines":lines,"polygons":polys,"surfaceMasks":material_masks,"surfaceOwnership":ownership,"planes":planes,"ceilingMask":raster(ceiling_mask) if ceiling_mask is not None else None,"stats":stats}
 def read_image(data):
     if not isinstance(data,str) or not data.startswith("data:image/jpeg;base64,"):raise ValueError("Expected JPEG data URL")
     b=base64.b64decode(data.split(",",1)[1],validate=True)

@@ -403,12 +403,16 @@ async function runPro(ticket){
   let resp=await fetch("/api/vision/analyze",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(1200000)});
   let v=await resp.json();if(!resp.ok||!v.ok)throw Error(v.error||"Analisis lokal gagal");
   if(ticket!==roomTicket||editing||room.surfaces.some((s,i)=>s.id!==ids[i]||s.brush?.length))return;
-  if(v.polygons?.length===room.surfaces.length){
+  if(v.planes?.length){
+    let previous=room.surfaces,byType=t=>previous.find(s=>s.type===t)?.setting||null;
+    room.surfaces=v.planes.map((p,i)=>({id:p.id,name:(surfaceNames[p.type]||p.type)+" "+(i+1),type:p.type,poly:p.poly,quad:p.quad,holes:[],meters:[3.2,2.6],seed:WSDetection.bestSeed(p.poly,[],p.type),setting:byType(p.type),source:"local-plane",confidence:p.confidence,plane:p.plane,normal:p.normal,residual:p.residual,neighbors:p.neighbors,raster:p.mask,objectRaster:null}));
+    selected=Math.max(0,room.surfaces.findIndex(s=>s.type==="floor"));activeGroup=null;
+  } else if(v.polygons?.length===room.surfaces.length){
     for(let i=0;i<room.surfaces.length;i++){let s=room.surfaces[i];s.poly=v.polygons[i];s.seed=WSDetection.bestSeed(s.poly,s.holes||[],s.type);if(s.referenceMeters)s.meters=s.referenceMeters.slice();}
   }
   const geometry=WSGeometry.calibrate(room.surfaces,v.lines||[],WSDetection.inside);
   if(v.ceilingMask)room.ceilingGuard=v.ceilingMask;
-  if(v.guard)setGuard(v.objects,v.guard,ids,"local",v.authority);
+  if(v.guard)setGuard(v.objects,v.guard,v.planes?.length?null:ids,"local",v.authority);
   // Surface masks are a separate confidence-gated channel (not object masks).
   if(v.surfaceMasks?.length===room.surfaces.length)for(let i=0;i<room.surfaces.length;i++){let s=room.surfaces[i],semanticPlane=["wall","floor"].includes(s.type),quality=v.stats?.surfaceQuality?.[i];s.analysisConfidence=quality?.confidence??null;if(v.surfaceMasks[i]&&quality?.accepted){s.raster=v.surfaceMasks[i];s.seed=seedFromRaster(s.raster,s.seed);s.requiresCalibration=false}else if(semanticPlane){s.requiresCalibration=true;s.setting=null}delete s.cache}
   lastLocalStats={...v.stats,geometry};proStatus=v.stats?.models?.sam2?"verified":"fallback";setEngineUI();reportDiagnostic();syncAll();schedule();
