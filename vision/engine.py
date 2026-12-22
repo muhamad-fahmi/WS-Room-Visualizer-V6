@@ -303,7 +303,7 @@ def robust_boundary(mask,guard,l,r,corner):
     return [[0,float(np.clip(ly,0,1))],[float(cx),float(cy)],[1,float(np.clip(ry,0,1))],[1,1],[0,1]]
 def analyze(image,surfaces,base):
     start=time.monotonic();w,h=image.size;rgb=np.array(image);guard=decode_raster(base,h,w);base_mask=guard.copy();authority=np.zeros_like(guard);exact=np.zeros_like(guard)
-    stats={"models":{"dino":False,"sam2":False,"depth":False,"semantic":False},"warnings":[],"acceptedObjects":0,"device":"cv","resolution":[w,h]};objects=[];accepted=[];floor_mask=None;surface_masks=[];ceiling_mask=geometric_ceiling_mask(rgb)
+    stats={"models":{"dino":False,"sam2":False,"depth":False,"semantic":False},"modelNames":{"dino":DINO,"sam2":SAM,"depth":DEPTH,"semantic":SEMANTIC},"warnings":[],"acceptedObjects":0,"detectedPlanes":len(surfaces),"acceptedPlanes":0,"renderedPlanes":0,"device":"cv","resolution":[w,h]};objects=[];accepted=[];floor_mask=None;surface_masks=[];ceiling_mask=geometric_ceiling_mask(rgb)
     stats["ceilingGeometryExclusion"]=bool(ceiling_mask is not None)
     if os.environ.get("WS_VISION_CV_ONLY")!="1":
         try:
@@ -382,6 +382,7 @@ def analyze(image,surfaces,base):
         except Exception:pass
     ownership,material_masks=surface_ownership([{**s,"poly":polys[i]} for i,s in enumerate(surfaces)],surface_masks,guard,ceiling_mask)
     stats["ownershipPixels"]=[int(np.count_nonzero(decode_raster(mask,h,w))) for mask in material_masks]
+    stats["acceptedPlanes"]=sum(mask is not None for mask in surface_masks);stats["renderedPlanes"]=sum(pixel>0 for pixel in stats["ownershipPixels"]);stats["fallback"]=not all(stats["models"].values())
     return {"ok":True,"guard":raster(guard),"authority":raster(authority),"objects":objects,"lines":lines,"polygons":polys,"surfaceMasks":material_masks,"surfaceOwnership":ownership,"ceilingMask":raster(ceiling_mask) if ceiling_mask is not None else None,"stats":stats}
 def read_image(data):
     if not isinstance(data,str) or not data.startswith("data:image/jpeg;base64,"):raise ValueError("Expected JPEG data URL")

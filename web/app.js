@@ -396,7 +396,7 @@ async function runPro(ticket){
  try{
   const health=await fetch("/api/vision/health",{signal:AbortSignal.timeout(2500)}).then(r=>r.json());
   if(!health.ok)throw Error(health.error||"Sidecar belum berjalan");
-  if(health.revision!=="v7.0-p0-surface-validation")throw Error("Sidecar Local Vision Pro versi lama. Hentikan lalu jalankan ulang vision/server.py agar validasi bidang dan kalibrasi plafon aktif.");
+  if(!health.revision||health.revision==="unknown")throw Error("Sidecar Local Vision Pro tidak dapat memverifikasi revisi Git. Jalankan dari checkout proyek.");
   if(ticket!==roomTicket)return;
   analysisStatus("Local Vision Pro · deteksi objek, SAM2, kedalaman & garis struktur… (unduhan pertama dapat lama)",true);
   let body={image:prepareSmallImage(roomImage,1280).toDataURL("image/jpeg",.96),surfaces:room.surfaces.map(({type,poly,quad,meters,seed,holes})=>({type,poly,quad,meters,seed,holes})),baseGuard:room.baseGuard};

@@ -1,8 +1,10 @@
 """Loopback-only sidecar. No credential access, no photos saved."""
-import json, threading, os
+import json, threading, os, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from engine import analyze, read_image
-VISION_REVISION="v7.0-p0-surface-validation"
+def revision():
+    try:return subprocess.check_output(["git","rev-parse","--short","HEAD"],cwd=os.path.dirname(os.path.dirname(__file__)),text=True,stderr=subprocess.DEVNULL).strip()
+    except Exception:return "unknown"
 LOCK=threading.Lock()
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,fmt,*args): print("[vision]",fmt%args,flush=True)
@@ -12,7 +14,7 @@ class Handler(BaseHTTPRequestHandler):
         try:self.wfile.write(data)
         except (BrokenPipeError,ConnectionResetError):pass
     def do_GET(self):
-        if self.path=="/health":self.reply(200,{"ok":True,"engine":"Local Vision Pro","revision":VISION_REVISION,"cvOnly":os.environ.get("WS_VISION_CV_ONLY")=="1","busy":LOCK.locked()})
+        if self.path=="/health":self.reply(200,{"ok":True,"engine":"Local Vision Pro","revision":revision(),"cvOnly":os.environ.get("WS_VISION_CV_ONLY")=="1","loadedModels":list(__import__("engine").MODELS),"busy":LOCK.locked()})
         else:self.reply(404,{"ok":False,"error":"Unknown route"})
     def do_POST(self):
         if self.path!="/analyze" or self.headers.get("Origin"):return self.reply(403,{"ok":False,"error":"Use local app proxy"})
