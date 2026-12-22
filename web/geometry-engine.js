@@ -2,6 +2,7 @@
 (function(g){
 "use strict";
 const clamp=(v,a,b)=>Math.min(b,Math.max(a,v)), cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], hom=p=>[p[0],p[1],1], add=(a,b)=>a.map((v,i)=>v+b[i]), mul=(a,k)=>a.map(v=>v*k);
+const contains=(p,poly)=>{let inside=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){let a=poly[i],b=poly[j];if((a[1]>p[1])!==(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0])inside=!inside}return inside};
 const line=(a,b)=>cross(hom(a),hom(b)), norm=l=>Math.hypot(l[0],l[1]), project=p=>p[2]>1e-5?p.slice(0,2).map(v=>v/p[2]):null;
 function hough(im){
  const {w,h,gx,gy}=im,N=90,R=2*Math.ceil(Math.hypot(w,h))+1,mid=(R-1)/2,acc=new Float32Array(N*R),cs=Array.from({length:N},(_,i)=>Math.cos(i*Math.PI/N)),sn=cs.map((_,i)=>Math.sin(i*Math.PI/N));
@@ -59,5 +60,26 @@ function sceneGraph(surfaces,segments=[]){
  const horizon=direction.length?direction.reduce((v,d)=>v+d[1]/d[0],0)/direction.length:null;
  return {vertices,edges,planes,adjacency:edges.filter(e=>e.planes.length>1),camera:{horizon,orientation:horizon==null?"unknown":horizon>0?"tilt-up":"tilt-down"}};
 }
-g.WSGeometry={calibrate,hough,fitAxisVP,sceneGraph};
+function normalField(depth,w,h){
+ const out=new Float32Array(w*h*3);if(!depth||depth.length!==w*h)return out;
+ for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){let i=y*w+x,dx=(depth[i+1]-depth[i-1])*.5,dy=(depth[i+w]-depth[i-w])*.5,n=Math.hypot(dx,dy,1)||1;
+  out[i*3]=-dx/n;out[i*3+1]=-dy/n;out[i*3+2]=1/n;
+ }return out
+}
+function smooth(values,r=4){let out=new Float32Array(values.length);for(let x=0;x<values.length;x++){let sum=0,weight=0;for(let d=-r;d<=r;d++){let j=x+d;if(j<0||j>=values.length)continue;let q=r+1-Math.abs(d);sum+=values[j]*q;weight+=q}out[x]=sum/weight}return out}
+function verticalSupport(segments,x){return segments.some(s=>{let dx=Math.abs(s[2]-s[0]),dy=Math.abs(s[3]-s[1]),mid=(s[0]+s[2])*.5;return dy>dx*2.5&&dy>.12&&Math.abs(mid-x)<.035})}
+function clipX(poly,x,keepLeft){let out=[];for(let i=0;i<poly.length;i++){let a=poly[i],b=poly[(i+1)%poly.length],ai=keepLeft?a[0]<=x:a[0]>=x,bi=keepLeft?b[0]<=x:b[0]>=x;if(ai)out.push(a.slice());if(ai!==bi){let t=(x-a[0])/(b[0]-a[0]);out.push([x,a[1]+(b[1]-a[1])*t])}}return out}
+function splitWalls(surfaces,depth,w,h,segments=[]){
+ if(!depth||depth.length!==w*h)return {applied:false,surfaces};const normals=normalField(depth,w,h),next=[];let split=0;
+ for(const wall of surfaces.filter(s=>s.type==="wall")){
+  const values=new Float32Array(w),count=new Uint16Array(w);for(let y=2;y<h-2;y+=2)for(let x=2;x<w-2;x+=2)if(contains([x/w,y/h],wall.poly)){values[x]+=normals[(y*w+x)*3];count[x]++}
+  for(let x=0;x<w;x++)values[x]=count[x]?values[x]/count[x]:NaN;
+  let fill=0;for(let x=0;x<w;x++){if(Number.isFinite(values[x]))fill=values[x];else values[x]=fill}for(let x=w-1;x>=0;x--)if(!count[x])values[x]=x<w-1?values[x+1]:values[x];
+  const avg=smooth(values),cuts=[];let strongest={x:0,jump:0};for(let x=Math.round(w*.10);x<Math.round(w*.90);x++){let jump=Math.abs(avg[x+2]-avg[x-2]);if(jump>.025&&verticalSupport(segments,x/w)&&jump>strongest.jump)strongest={x,jump}}if(strongest.jump)cuts.push(strongest.x/w)
+  if(!cuts.length){next.push(wall);continue}let parts=[wall.poly];for(const cut of cuts){let replaced=[];for(const p of parts){let a=clipX(p,cut,true),b=clipX(p,cut,false);if(a.length>=3&&b.length>=3){replaced.push(a,b)}else replaced.push(p)}parts=replaced}
+  if(parts.length<2||parts.some(p=>p.length!==4)){next.push(wall);continue}split++;parts.forEach((poly,i)=>next.push({...wall,id:(wall.id||"wall")+"-face-"+(i+1),name:"Dinding "+(i+1),poly,quad:poly.map(p=>p.slice()),confidence:"depth-and-line"}));
+ }
+ if(!split)return {applied:false,surfaces,normals};let others=surfaces.filter(s=>s.type!=="wall");return {applied:true,surfaces:[...next,...others],normals,splitWalls:split};
+}
+g.WSGeometry={calibrate,hough,fitAxisVP,sceneGraph,normalField,splitWalls};
 })(globalThis);

@@ -332,6 +332,12 @@ function applyGeometry(v,ids){
  for(let s of room.surfaces){s.poly=change(s.poly);s.quad=change(s.quad);s.seed=WSDetection.bestSeed(s.poly,s.holes||[],s.type);delete s.cache}
  syncAll();schedule();
 }
+function applyDiscoveredPlanes(planes,ids){
+ if(!room?.custom||editing||!Array.isArray(planes)||!planes.length||ids?.some((id,i)=>room.surfaces[i]?.id!==id))return;
+ const wallSetting=room.surfaces.find(s=>s.type==="wall")?.setting||null,activeId=currentSurface()?.id;
+ room.surfaces=planes.map(s=>({...s,id:s.id||localId(),setting:s.type==="wall"?wallSetting:null,protect:[],objectRaster:null,cache:null}));
+ selected=Math.max(0,room.surfaces.findIndex(s=>s.id===activeId));syncAll();schedule();
+}
 function statusPrefix(){return engine==="cloudflare"?(cloudState==="success"?((room?.cloudStats?.addedPixels||room?.cloudStats?.removedPixels)?"Cloudflare "+room.cloudStats.cloudContours+" kontur diterapkan · ":"Cloudflare respons diterima (mask belum terkonfirmasi) · "):cloudState==="failed"?"Cloudflare gagal, hasil lokal · ":"Cloudflare berjalan paralel · "):""}
 function statsLabel(v){return [v.detector?"YOLOS":null,v.panoptic===true?"DETR panoptic":null,v.sam?"SlimSAM":null,v.depth?"Depth Anything":null,v.semantic?"Semantic planes":null].filter(Boolean).join(" + ")||"CV"}
 function runSam(ticket){
@@ -348,6 +354,7 @@ function runSam(ticket){
   if(v.kind==="progress")analysisStatus(prefix+v.stage+" memuat model "+(v.percent||0)+"% · foto tetap lokal.",true,state);
   else if(v.kind==="stage")analysisStatus(prefix+v.message,true,state);
   else if(v.kind==="geometry"){applyGeometry(v.geometry,ids)}
+  else if(v.kind==="planes"){applyDiscoveredPlanes(v.surfaces,ids)}
   else if(v.kind==="guard"||v.kind==="done"){
     setGuard(v.objects,v.guard,ids,"local",v.authority||null);
     analysisStatus(prefix+statsLabel(v.stats)+" · "+v.objects.length+" kandidat objek · "+(v.kind==="done"?"Mask akhir tersedia · periksa kontur.":"Mask sementara · kalibrasi berlanjut…"),v.kind!=="done",state);

@@ -3,6 +3,7 @@
 import "./mask-engine.js";
 import "./refine-engine.js";
 import "./fusion-engine.js";
+import "./geometry-engine.js";
 import {VisionRuntime} from "./vision-runtime.js";
 const M=globalThis.WSMask;
 const {clamp,inside,encode,union,maskPoly,dilate,close,components,fillInterior,boxOverlap,boxArea,rawMask,boxOf}=M;
@@ -79,6 +80,7 @@ function resizeNearest(data,w,h,nw,nh,channels=1){
  for(let y=0;y<nh;y++)for(let x=0;x<nw;x++){let i=((y*h/nh|0)*w+(x*w/nw|0))*channels,j=(y*nw+x)*channels;for(let c=0;c<channels;c++)out[j+c]=data[i+c]}
  return out
 }
+function imageLines(rgba,w,h){let gx=new Float32Array(w*h),gy=new Float32Array(w*h),l=new Float32Array(w*h);for(let i=0;i<l.length;i++)l[i]=rgba[i*4]*.2126+rgba[i*4+1]*.7152+rgba[i*4+2]*.0722;for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){let i=y*w+x;gx[i]=(l[i+1-w]+2*l[i+1]+l[i+1+w]-l[i-1-w]-2*l[i-1]-l[i-1+w])/4;gy[i]=(l[i+w-1]+2*l[i+w]+l[i+w+1]-l[i-w-1]-2*l[i-w]-l[i-w+1])/4}return WSGeometry.hough({w,h,gx,gy})}
 function graphRefine(rgba,w,h,surfaces,base,objects,depth){
  const scale=Math.min(1,400/Math.max(w,h)),nw=Math.max(1,Math.round(w*scale)),nh=Math.max(1,Math.round(h*scale));
  const r=WSRefine.refine(resizeNearest(rgba,w,h,nw,nh,4),nw,nh,surfaces,resizeNearest(base,w,h,nw,nh),objects,depth?resizeNearest(depth,w,h,nw,nh):null);
@@ -87,25 +89,26 @@ function graphRefine(rgba,w,h,surfaces,base,objects,depth){
 onmessage=async e=>{
  if(e.data.kind==="cloud-hints"){if(e.data.id===taskId)cloudHints.push(...(e.data.objects||[]));return}
  if(e.data.kind==="cancel"){cancelled.add(e.data.id);return}
- const {id,image,surfaces,objects:initial=[]}=e.data;taskId=id;cloudHints=initial.slice();
+ const {id,image,surfaces,objects:initial=[]}=e.data;taskId=id;cloudHints=initial.slice();let activeSurfaces=surfaces;
  let objects=[],stats={detector:false,depth:false,sam:false,objectMasks:0,panoptic:"dilewati: tidak memblokir kontur"},guard;
  try{await setup();let img=await lib.RawImage.read(image),w=img.width,h=img.height,rgba=rgbaOf(img);
-  const cv=M.colorGuard(rgba,w,h,surfaces,[]);let base=cv.guard;
+  const cv=M.colorGuard(rgba,w,h,activeSurfaces,[]);let base=cv.guard;
   for(let o of cv.proposals)addObject(objects,o);allHints(objects);
-  let r=graphRefine(rgba,w,h,surfaces,base,objects,null);guard=WSRefine.removeGlare(rgba,w,h,surfaces,r.guard,objects);stats.graphCut=r.stats;
+  let r=graphRefine(rgba,w,h,activeSurfaces,base,objects,null);guard=WSRefine.removeGlare(rgba,w,h,activeSurfaces,r.guard,objects);stats.graphCut=r.stats;
   send("guard",{guard:{w,h,data:encode(guard)},objects:safeObjects(objects),stats,phase:"cv"});
   // Depth is now the first ML inference, not an afterthought blocked by DETR.
   const depth=await getDepth(img);stats.depth=!!depth;allHints(objects);
-  r=graphRefine(rgba,w,h,surfaces,base,objects,depth);guard=WSRefine.removeGlare(rgba,w,h,surfaces,r.guard,objects);stats.graphCut=r.stats;
+  const planes=WSGeometry.splitWalls(activeSurfaces,depth,w,h,imageLines(rgba,w,h));if(planes.applied){activeSurfaces=planes.surfaces;stats.wallFaces=planes.splitWalls;send("planes",{surfaces:activeSurfaces})}
+  r=graphRefine(rgba,w,h,activeSurfaces,base,objects,depth);guard=WSRefine.removeGlare(rgba,w,h,activeSurfaces,r.guard,objects);stats.graphCut=r.stats;
   send("guard",{guard:{w,h,data:encode(guard)},objects:safeObjects(objects),stats,phase:"depth"});
   stats.detector=await detectYOLOS(img,objects,stats);allHints(objects);
   stats.detectedObjects=objects.filter(o=>o.source==="yolos"||o.source==="cloudflare").map(({label,box,source})=>({label,box,source}));
-  r=graphRefine(rgba,w,h,surfaces,base,objects,depth);guard=WSRefine.removeGlare(rgba,w,h,surfaces,r.guard,objects);stats.graphCut=r.stats;
+  r=graphRefine(rgba,w,h,activeSurfaces,base,objects,depth);guard=WSRefine.removeGlare(rgba,w,h,activeSurfaces,r.guard,objects);stats.graphCut=r.stats;
   send("guard",{guard:{w,h,data:encode(guard)},objects:safeObjects(objects),stats,phase:"detection"});
-  const sam=await samObjects(img,objects,guard,surfaces);stats.sam=sam.ok;stats.objectMasks=sam.refined;stats.samWarnings=sam.failures;
-  allHints(objects);r=graphRefine(rgba,w,h,surfaces,base,objects,depth);guard=r.guard;stats.graphCut=r.stats;
+  const sam=await samObjects(img,objects,guard,activeSurfaces);stats.sam=sam.ok;stats.objectMasks=sam.refined;stats.samWarnings=sam.failures;
+  allHints(objects);r=graphRefine(rgba,w,h,activeSurfaces,base,objects,depth);guard=r.guard;stats.graphCut=r.stats;
   // Limited edge expansion along depth-consistent contours; no full-box mask.
-  guard=WSRefine.removeGlare(rgba,w,h,surfaces,guard,objects);
+  guard=WSRefine.removeGlare(rgba,w,h,activeSurfaces,guard,objects);
   const fusion=WSFusion.apply(guard,sam.instances||[],w,h);stats.replacement=fusion.stats;
   send("done",{guard:{w,h,data:encode(fusion.guard)},authority:{w,h,data:encode(fusion.authority)},objects:safeObjects(objects),stats});
  }catch(e){stats.localError=String(e?.message||e).slice(0,240);send("error",{stats,message:"Model lokal tidak selesai; mask terbaik yang tersedia dipertahankan."})}
