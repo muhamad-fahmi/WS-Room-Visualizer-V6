@@ -4,6 +4,8 @@ vision/dataset/masks/
 vision/models/
 vision/reports/
 vision/checkpoints/
+vision/benchmark/cases/
+vision/benchmark/runs/
 .env.local
 .env.*.local
 dist/
