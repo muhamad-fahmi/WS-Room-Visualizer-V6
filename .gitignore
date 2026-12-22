@@ -1,4 +1,9 @@
 .env
+vision/dataset/images/
+vision/dataset/masks/
+vision/models/
+vision/reports/
+vision/checkpoints/
 .env.local
 .env.*.local
 dist/
