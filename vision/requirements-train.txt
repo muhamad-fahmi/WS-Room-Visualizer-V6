@@ -1,4 +1,0 @@
--r requirements.txt
-datasets>=3.0,<4
-accelerate>=1.0,<2
-pycocotools>=2.0.8,<3
