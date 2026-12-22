@@ -11,5 +11,8 @@
   "version": "7.0.0",
   "engines": {
     "node": ">=22"
+  },
+  "dependencies": {
+    "three": "0.180.0"
   }
 }
