@@ -1,0 +1,55 @@
+// Shared projective room coordinate system. Geometry is independent of mask.
+(function(g){
+"use strict";
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v)), cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], hom=p=>[p[0],p[1],1], add=(a,b)=>a.map((v,i)=>v+b[i]), mul=(a,k)=>a.map(v=>v*k);
+const line=(a,b)=>cross(hom(a),hom(b)), norm=l=>Math.hypot(l[0],l[1]), project=p=>p[2]>1e-5?p.slice(0,2).map(v=>v/p[2]):null;
+function hough(im){
+ const {w,h,gx,gy}=im,N=90,R=2*Math.ceil(Math.hypot(w,h))+1,mid=(R-1)/2,acc=new Float32Array(N*R),cs=Array.from({length:N},(_,i)=>Math.cos(i*Math.PI/N)),sn=cs.map((_,i)=>Math.sin(i*Math.PI/N));
+ for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){let i=y*w+x,m=Math.hypot(gx[i],gy[i]);if(m<17)continue;let a=(Math.round(Math.atan2(gy[i],gx[i])*N/Math.PI)+N*2)%N;for(let d=-1;d<=1;d++){let k=(a+d+N)%N,r=Math.round(x*cs[k]+y*sn[k])+mid; if(r>=0&&r<R)acc[k*R+r]+=Math.min(48,m)/25}}
+ let peaks=[];for(let a=0;a<N;a++)for(let r=1;r<R-1;r++)if(acc[a*R+r]>18&&acc[a*R+r]>=acc[a*R+r-1]&&acc[a*R+r]>=acc[a*R+r+1])peaks.push([a,r-mid,acc[a*R+r]]);
+ peaks.sort((a,b)=>b[2]-a[2]);let out=[];
+ for(let [a,r] of peaks.slice(0,110)){let c=cs[a],s=sn[a],pts=[];for(let t=-Math.hypot(w,h);t<Math.hypot(w,h);t+=1){let x=Math.round(c*r-s*t),y=Math.round(s*r+c*t);if(x<2||x>=w-2||y<2||y>=h-2)continue;let i=y*w+x;if(Math.abs(gx[i]*c+gy[i]*s)>13)pts.push([x/w,y/h,t])}
+ if(pts.length<18)continue;let p=pts[0],q=pts.at(-1);if(pts.length/(q[2]-p[2]+1)<.30||Math.hypot(p[0]-q[0],p[1]-q[1])<.11)continue;
+ if(out.some(z=>Math.hypot(z[0]-p[0],z[1]-p[1])+Math.hypot(z[2]-q[0],z[3]-q[1])<.06))continue;out.push([...p.slice(0,2),...q.slice(0,2)]);if(out.length>=60)break}
+ return out
+}
+function fitAxisVP(origin,end,segments,poly,inside){
+ let base=line(origin,end),bn=norm(base),dx=end[0]-origin[0],dy=end[1]-origin[1],len=Math.hypot(dx,dy);if(len<.02)return null;
+ let list=[];
+ for(let s of segments||[]){if(s.length!==4||!s.every(Number.isFinite))continue;let a=s.slice(0,2),b=s.slice(2),x=b[0]-a[0],y=b[1]-a[1],l=Math.hypot(x,y);
+ if(l<.075||!inside(a.map((v,i)=>(v+b[i])/2),poly)||Math.abs(dx*x+dy*y)/(l*len)<.70||Math.abs(x)<.025)continue;
+ let L=line(a,b),v=cross(base,L);if(Math.abs(v[2])<1e-5)continue;let p=v.slice(0,2).map(z=>z/v[2]);if(!p.every(Number.isFinite)||Math.hypot(p[0]-origin[0],p[1]-origin[1])<.12||Math.hypot(p[0],p[1])>20)continue;
+ // A room's vanishing direction lies beyond the corner, not inside its visible floor edge.
+ if((p[0]-origin[0])*dx+(p[1]-origin[1])*dy>=-.02||p[1]>origin[1]-.035)continue;
+ list.push({L,a,b,p,l});
+ }
+ let best=null;for(let v of list){let count=0,weight=0;for(let u of list){let dist=Math.abs(u.L[0]*v.p[0]+u.L[1]*v.p[1]+u.L[2])/norm(u.L),angle=dist/Math.max(.1,Math.hypot(v.p[0]-u.a[0],v.p[1]-u.a[1]));if(angle<.018){count++;weight+=u.l}}if(count>=3&&(!best||weight>best.weight))best={vp:v.p,count,weight}}
+ return best
+}
+function axis(O,P,VP){
+ // Solve lambda such that project(O + lambda VP) = P.
+ let v=VP.length===3?VP:hom(VP),x=v[0]-P[0]*v[2],y=v[1]-P[1]*v[2],den=x*x+y*y;
+ if(den<1e-10)return [P[0]-O[0],P[1]-O[1],0];let k=((P[0]-O[0])*x+(P[1]-O[1])*y)/den;return mul(v,k);
+}
+function calibrate(surfaces,segments=[],inside=(p,poly)=>{let b=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){let a=poly[i],c=poly[j];if((a[1]>p[1])!==(c[1]>p[1])&&p[0]<(c[0]-a[0])*(p[1]-a[1])/(c[1]-a[1])+a[0])b=!b}return b}){
+ let floor=surfaces.find(s=>s.type==="floor"),walls=surfaces.filter(s=>s.type==="wall");if(!floor||walls.length!==2||floor.poly.length!==5)return {applied:false};
+ const [l,corner,r]=floor.poly, left=walls.find(s=>s.poly.some(p=>Math.abs(p[0])<.001)),right=walls.find(s=>s!==left);if(!left||!right||corner[0]<.12||corner[0]>.88||corner[1]>=Math.min(l[1],r[1])-.02)return {applied:false};
+ let top=left.poly.find(p=>p[1]<.04&&p[0]>.08&&p[0]<.95);if(!top)return {applied:false};
+ let L=fitAxisVP(corner,l,segments,left.poly,inside),R=fitAxisVP(corner,r,segments,right.poly,inside);
+ // With missing evidence use a shared estimated horizon, not two independently stretched grids.
+ let horizon=clamp(L&&R?(L.vp[1]+R.vp[1])/2:L?L.vp[1]:R?R.vp[1]:corner[1]-.52,-2,corner[1]-.10);
+ const atH=p=>[corner[0]+(p[0]-corner[0])*(horizon-corner[1])/(p[1]-corner[1]),horizon];
+ let O=hom(corner),U=axis(O,l,atH(l)),W=axis(O,r,atH(r)),V=[top[0]-corner[0],top[1]-corner[1],0];
+ // The two floor axes approach the camera. Shorten the virtual reference
+ // lengths jointly before the projective denominator reaches zero.
+ let shrink=Math.min(1,.77/Math.max(.001,-U[2]-W[2]));U=mul(U,shrink);W=mul(W,shrink);
+ let a=project(add(O,U)),b=project(add(O,W)),c=project(add(add(O,U),W)),t=project(add(O,V)),lt=project(add(add(O,U),V)),rt=project(add(add(O,W),V));
+ if([a,b,c,t,lt,rt].some(p=>!p||p.some(v=>Math.abs(v)>12)))return {applied:false};
+ left.quad=[lt,t,corner,a];right.quad=[t,rt,b,corner];floor.quad=[corner,b,c,a];
+ for(let s of [left,right,floor]){if(!s.referenceMeters)s.referenceMeters=s.meters.slice();else s.meters=s.referenceMeters.slice()}
+ let height=(left.meters[1]+right.meters[1])/2;left.meters=[left.meters[0]*shrink,height];right.meters=[right.meters[0]*shrink,height];floor.meters=[right.meters[0],left.meters[0]];
+ // Both walls have the same V and the floor shares their horizontal axes.
+ return {applied:true,horizon,vanishingPoints:[atH(l),atH(r)],lineSupport:[L?.count||0,R?.count||0],estimated:!L||!R};
+}
+g.WSGeometry={calibrate,hough,fitAxisVP};
+})(globalThis);
