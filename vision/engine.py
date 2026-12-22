@@ -203,7 +203,8 @@ def geometric_ceiling_mask(rgb):
         span=(x1-x0)/w;length=math.hypot(x1-x0,y1-y0)/math.hypot(w,h)
         if x0/w>.075 or span<.25 or length<.20:continue
         slope=(y1-y0)/max(1,x1-x0);left=y0/h;right=y1/h
-        if not (.13<left<.62 and .16<right<.70 and .07<abs(slope)<.72):continue
+        if not (.08<left<.62 and .08<right<.70 and abs(slope)<.72):continue
+        if abs(slope)<.07 and not (.08<(left+right)/2<.42 and span>.48):continue
         score=length+span*.35-abs(slope-.38)*.08
         if best is None or score>best[0]:best=(score,x0/w,y0/h,slope)
     if best is None:return None
