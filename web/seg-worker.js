@@ -3,14 +3,16 @@
 import "./mask-engine.js";
 import "./refine-engine.js";
 import "./fusion-engine.js";
-const M=globalThis.WSMask,URL="https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
+import {VisionRuntime} from "./vision-runtime.js";
+const M=globalThis.WSMask;
 const {clamp,inside,encode,union,maskPoly,dilate,close,components,fillInterior,boxOverlap,boxArea,rawMask,boxOf}=M;
 let lib,processor,model,embeddings;
+const runtime=new VisionRuntime(),cancelled=new Set();
 const rect=([a,b,c,d])=>[[a,b],[c,b],[c,d],[a,d]];
 const inBox=(x,y,b)=>x>=b[0]&&x<=b[2]&&y>=b[1]&&y<=b[3];
 const expand=(b,f=.06)=>[clamp(b[0]-Math.max(.005,(b[2]-b[0])*f)),clamp(b[1]-Math.max(.005,(b[3]-b[1])*f)),clamp(b[2]+Math.max(.005,(b[2]-b[0])*f)),clamp(b[3]+Math.max(.005,(b[3]-b[1])*f))];
 let taskId=null,cloudHints=[];
-const send=(kind,data={})=>postMessage({kind,id:taskId,...data});
+const send=(kind,data={})=>{if(!cancelled.has(taskId))postMessage({kind,id:taskId,...data})};
 const stage=message=>send("stage",{message});
 const progress=name=>x=>{if(x.status==="progress")send("progress",{stage:name,percent:Math.round(x.progress||0)})};
 const MODEL_PROTECT=/^(person|chair|couch|sofa|potted plant|bed|dining table|tv|laptop|refrigerator|microwave|oven|toilet|sink|bathtub|bottle|vase|clock|book|cup|bowl|handbag|backpack|cat|dog|bench|remote|keyboard|mouse|cell phone|hair drier|toothbrush|scissors|mirror|window|door|curtain|rug|carpet|counter|cabinet|shelf|table|towel|light|lamp|picture|sign|banner|paper|furniture|pillow|blanket|ceiling|plant|flower|food|appliance|glass|faucet|dispenser|hose|drain)(\b|[-_])/i;
@@ -18,9 +20,9 @@ function planeType(label){let t=label.toLowerCase();if(/^(wall|brick wall|stone 
 function sameObject(o,b,label){let z=boxOverlap(o.box,b);return z/Math.max(.00001,Math.min(boxArea(o.box),boxArea(b)))>.65&&(o.label.toLowerCase()===label.toLowerCase()||o.source==="cv"||label==="CV foreground")}
 function addObject(list,o){if(!o.box||boxArea(o.box)<.00055||boxArea(o.box)>.65)return;let dup=list.find(v=>sameObject(v,o.box,o.label)&&!(v.source==="cv"&&o.source!=="cv"&&boxArea(o.box)<boxArea(v.box)*.55));if(dup){if(o.source==="cloudflare"&&(o.poly||dup.source==="cv")||o.source==="yolos"&&dup.source==="cv")Object.assign(dup,o);else if(o.mask&&!dup.mask)dup.mask=o.mask;return}list.push(o)}
 function rgbaOf(img){const d=img.data,n=img.width*img.height,c=img.channels||Math.floor(d.length/n),out=new Uint8ClampedArray(n*4);for(let i=0;i<n;i++){out[i*4]=d[i*c];out[i*4+1]=d[i*c+Math.min(1,c-1)];out[i*4+2]=d[i*c+Math.min(2,c-1)];out[i*4+3]=255}return out}
-async function setup(){lib??=await import(URL);lib.env.allowLocalModels=false;lib.env.useBrowserCache=true;lib.env.backends.onnx.wasm.numThreads=1}
-async function detectYOLOS(img,objects,stats){let pipe;try{stage("YOLOS · mendeteksi posisi benda…");pipe=await lib.pipeline("object-detection","Xenova/yolos-tiny",{dtype:"q8",device:"wasm",progress_callback:progress("YOLOS")});stage("YOLOS · inferensi posisi objek…");const all=await pipe(img,{threshold:.10,percentage:false});stats.yolosCandidates=all.slice(0,18).map(d=>({label:d.label,score:Math.round(d.score*1000)/1000}));for(let d of all.sort((a,b)=>b.score-a.score).slice(0,22)){if(!MODEL_PROTECT.test(d.label)||!d.box||d.score<.20&&!/^(toilet|sink|bathtub|chair|couch|bed)$/i.test(d.label))continue;const b=[d.box.xmin/img.width,d.box.ymin/img.height,d.box.xmax/img.width,d.box.ymax/img.height].map(v=>clamp(v));if(b.every(Number.isFinite))addObject(objects,{label:d.label,box:b,source:"yolos",score:d.score})}return true}catch{return false}finally{try{await pipe?.dispose()}catch{}}}
-async function getDepth(img){let pipe;try{stage("Depth Anything V2 · memetakan kedalaman relatif…");pipe=await lib.pipeline("depth-estimation","onnx-community/depth-anything-v2-small",{dtype:"q8",device:"wasm",progress_callback:progress("Depth Anything V2")});stage("Depth Anything V2 · inferensi kedalaman…");let d=await pipe(img),map=d.depth,w=img.width,h=img.height;let out=new Uint8Array(w*h),channels=map.channels||1;for(let y=0;y<h;y++)for(let x=0;x<w;x++)out[y*w+x]=map.data[((y*map.height/h|0)*map.width+(x*map.width/w|0))*channels];return out}catch{send("warning",{stage:"Depth",message:"Estimasi kedalaman tidak tersedia."});return null}finally{try{await pipe?.dispose()}catch{}}}
+async function setup(){({library:lib}=await runtime.setup())}
+async function detectYOLOS(img,objects,stats){try{stage("YOLOS · mendeteksi posisi benda…");const pipe=await runtime.pipeline("object-detection","Xenova/yolos-tiny",{progressCallback:progress("YOLOS")});stage("YOLOS · inferensi posisi objek…");const all=await pipe(img,{threshold:.10,percentage:false});if(cancelled.has(taskId))return false;stats.yolosCandidates=all.slice(0,18).map(d=>({label:d.label,score:Math.round(d.score*1000)/1000}));for(let d of all.sort((a,b)=>b.score-a.score).slice(0,22)){if(!MODEL_PROTECT.test(d.label)||!d.box||d.score<.20&&!/^(toilet|sink|bathtub|chair|couch|bed)$/i.test(d.label))continue;const b=[d.box.xmin/img.width,d.box.ymin/img.height,d.box.xmax/img.width,d.box.ymax/img.height].map(v=>clamp(v));if(b.every(Number.isFinite))addObject(objects,{label:d.label,box:b,source:"yolos",score:d.score})}return true}catch{return false}}
+async function getDepth(img){try{stage("Depth Anything V2 · memetakan kedalaman relatif…");const pipe=await runtime.pipeline("depth-estimation","onnx-community/depth-anything-v2-small",{progressCallback:progress("Depth Anything V2")});stage("Depth Anything V2 · inferensi kedalaman…");let d=await pipe(img),map=d.depth,w=img.width,h=img.height;if(cancelled.has(taskId))return null;let out=new Float32Array(w*h),channels=map.channels||1;for(let y=0;y<h;y++)for(let x=0;x<w;x++)out[y*w+x]=map.data[((y*map.height/h|0)*map.width+(x*map.width/w|0))*channels];return out}catch{send("warning",{stage:"Depth",message:"Estimasi kedalaman tidak tersedia."});return null}}
 async function segment(img,opts){let inputs=await processor(img,opts);if(!embeddings)embeddings=await model.get_image_embeddings(inputs);let output=await model({...inputs,...embeddings});let masks=await processor.post_process_masks(output.pred_masks,inputs.original_sizes,inputs.reshaped_input_sizes);let t=masks[0],w=t.dims.at(-1),h=t.dims.at(-2),n=w*h;return {w,h,n,data:t.data,count:Math.min(3,Math.floor(t.data.length/n)),scores:output.iou_scores?.data||[]}}
 function chooseObject(m,b,prior,w,h){
  let best=null,rank=-1;const area=Math.max(1,boxArea(b)*w*h);let priorN=0;if(prior)for(let x of prior)if(x)priorN++;
@@ -84,6 +86,7 @@ function graphRefine(rgba,w,h,surfaces,base,objects,depth){
 }
 onmessage=async e=>{
  if(e.data.kind==="cloud-hints"){if(e.data.id===taskId)cloudHints.push(...(e.data.objects||[]));return}
+ if(e.data.kind==="cancel"){cancelled.add(e.data.id);return}
  const {id,image,surfaces,objects:initial=[]}=e.data;taskId=id;cloudHints=initial.slice();
  let objects=[],stats={detector:false,depth:false,sam:false,objectMasks:0,panoptic:"dilewati: tidak memblokir kontur"},guard;
  try{await setup();let img=await lib.RawImage.read(image),w=img.width,h=img.height,rgba=rgbaOf(img);

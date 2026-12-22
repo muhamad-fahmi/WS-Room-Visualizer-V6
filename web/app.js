@@ -81,7 +81,7 @@ function setAnalysisGate(open,message=""){
  if(message)$("analysisGateText").textContent=message;
 }
 function settleAnalysis(){if(!analysisPending.local&&!analysisPending.cloud)setAnalysisGate(false)}
-function cancelSeg(){if(segTimer)clearTimeout(segTimer);segTimer=null;if(segWorker)segWorker.terminate();segWorker=null}
+function cancelSeg(){if(segTimer)clearTimeout(segTimer);segTimer=null;if(segWorker){segWorker.postMessage({kind:"cancel",id:roomTicket});segWorker.terminate()}segWorker=null}
 function renderHotspots(){
  const wrap=$("hotspots");wrap.replaceChildren();if(!room||editing||mode==="original"||mode==="compare"||mode==="mask")return;
  let seen=new Set();
