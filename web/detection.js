@@ -27,7 +27,7 @@ function lineScore(g,x0,y0,x1,y1,axis){
 }
 function wallCorner(g){
  let best={x:.5,bottomX:.5,score:0};
- for(let x=.16;x<=.84;x+=.018)for(let slope=-.055;slope<=.055;slope+=.0275){
+ for(let x=.07;x<=.93;x+=.018)for(let slope=-.055;slope<=.055;slope+=.0275){
  let b=x+slope,score=lineScore(g,x,.01,b,.62,"x");
  // Reward visually sustained vertical joins, as opposed to an edge of a small object.
  let upper=lineScore(g,x,.015,x+slope*.32,.23,"x");
@@ -78,8 +78,8 @@ function auto(canvas){
  // converging floor edges and at least one visible vertical architectural edge.
  if(joint.score>32&&joint.leftScore>19&&joint.rightScore>19&&joint.vertical>12&&joint.m<Math.min(joint.left,joint.right)-.035){
    split=true;seam=joint.topX;slope=joint.x-joint.topX;meet=joint.m;left=joint.left;right=joint.right;
- } else if(vertical.score>27&&vertical.x>.25&&vertical.x<.75){
-   const x=clamp(vertical.x,.25,.75),l=boundary(g,0,x),r=boundary(g,x,1,{side:"a",y:l.b});
+ } else if(vertical.score>27&&vertical.x>.07&&vertical.x<.93){
+   const x=clamp(vertical.x,.07,.93),l=boundary(g,0,x),r=boundary(g,x,1,{side:"a",y:l.b});
    if(l.score>20&&r.score>20&&Math.abs(l.b-r.a)<.09&&l.a>l.b+.03&&r.b>r.a+.03){split=true;seam=x;slope=vertical.bottomX-vertical.x;meet=(l.b+r.a)/2;left=l.a;right=r.b}
  }
  let emit=(name,type,poly,quad,meters)=>{const holes=[];let seed=bestSeed(poly,holes,type);surfaces.push({name,type,poly,quad,holes,meters,seed,source:"local",confidence:"estimate",layout:"straight",raster:null})};
