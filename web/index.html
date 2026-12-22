@@ -31,6 +31,7 @@
       <label class="range-label">Skala visual <strong id="scaleLabel">100%</strong></label><input id="scale" type="range" min="50" max="170" value="100" step="5">
       <button class="text-btn remove" id="removeMaterial">Hapus material dari permukaan</button>
     </div>
+    <section class="calibration-panel" id="calibrationPanel" aria-labelledby="calibrationTitle"><div class="settings-header"><div><p class="eyebrow">MASK CALIBRATION</p><h3 id="calibrationTitle">Batas bidang aktif</h3></div><button class="text-btn" id="showMask">Lihat mask</button></div><p class="calibration-copy">Naikkan batas kiri dan kanan sampai material berhenti tepat pada plafon atau pertemuan dinding–lantai.</p><label class="range-label">Batas kiri <strong id="boundaryLeftLabel">0%</strong></label><input id="boundaryLeft" type="range" min="0" max="85" value="0" step="1"><label class="range-label">Batas kanan <strong id="boundaryRightLabel">0%</strong></label><input id="boundaryRight" type="range" min="0" max="85" value="0" step="1"><div class="calibration-actions"><button class="outline" id="traceBoundary">Telusuri batas</button><button class="outline" id="calibratePerspective">4 titik perspektif</button></div><button class="text-btn remove" id="resetBoundary">Reset kalibrasi bidang</button></section>
   </aside>
 </section>
 <footer><span>Wisma Sehati · WS Room Visualizer</span><span>Foto diproses lokal, kecuali Cloudflare AI diaktifkan.</span></footer>
