@@ -7,7 +7,9 @@ Each manifest item must provide an image, indexed semantic mask, instance masks,
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r vision/requirements-train.txt
 .\.venv\Scripts\python.exe vision/ml/import_annotations.py --manifest vision/dataset/manifest.json --format label-studio --input labels.json
+ .\.venv\Scripts\python.exe vision/ml/register_candidates.py --manifest vision/dataset/manifest.json "D:\Devlab\coba test\1b14d03daa62ce5bd521f569632ff342.jpg" "D:\Devlab\coba test\0fdce0153cd2c9a4188722b12922d2cb.jpg"
 .\.venv\Scripts\python.exe vision/ml/prepare_dataset.py --manifest vision/dataset/manifest.json --root vision/dataset
+ .\.venv\Scripts\python.exe vision/ml/train_segformer.py --manifest vision/dataset/manifest.json --root vision/dataset --output vision/checkpoints/segformer-001
 .\.venv\Scripts\python.exe vision/ml/evaluate.py --manifest vision/dataset/manifest.json --root vision/dataset --predictions predictions --out reports/test.json
 .\.venv\Scripts\python.exe vision/ml/registry.py --registry vision/models/registry.json --checkpoint checkpoints/model --report reports/test.json --version segformer-001
 ```
