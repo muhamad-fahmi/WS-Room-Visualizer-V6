@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build-worker.mjs",
-    "test": "npm run build && node scripts/check-worker.mjs && node scripts/check-mask.mjs && node scripts/check-refine.mjs && node scripts/check-v6.mjs && node scripts/check-scene-graph.mjs && node scripts/check-proxy.mjs && .\\.venv\\Scripts\\python.exe vision/check_geometry.py && .\\.venv\\Scripts\\python.exe vision/check_surface_validation.py && .\\.venv\\Scripts\\python.exe vision/check_ownership.py",
+    "test": "npm run build && node scripts/check-worker.mjs && node scripts/check-mask.mjs && node scripts/check-refine.mjs && node scripts/check-v6.mjs && node scripts/check-scene-graph.mjs && node scripts/check-proxy.mjs && .\\.venv\\Scripts\\python.exe vision/check_geometry.py && .\\.venv\\Scripts\\python.exe vision/check_surface_validation.py && .\\.venv\\Scripts\\python.exe vision/check_ownership.py && .\\.venv\\Scripts\\python.exe vision/check_ceiling_fixture.py",
     "dev": "npm run build && node --env-file-if-exists=.env scripts/dev.mjs",
     "vision": ".\\.venv\\Scripts\\python.exe vision/server.py"
   },

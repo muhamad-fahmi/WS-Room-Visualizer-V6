@@ -62,7 +62,7 @@ def detect(image):
             area=(box[2]-box[0])*(box[3]-box[1])/(w*h)
             if area<.0002 or area>.93:continue
             if score<.29 and not any(x in label for x in ("hose","drain","dispenser","poster","faucet","pipe","sign")):continue
-            found.append({"label":label,"box":box,"score":round(score,4),"surface":label=="floor"})
+            found.append({"label":label,"box":box,"score":round(score,4),"surface":label in ("floor","cabinet","vanity cabinet")})
     result=[]
     for item in sorted(found,key=lambda x:x["score"],reverse=True):
         if not any(overlap(item["box"],v["box"])>.78 and item["surface"]==v["surface"] for v in result):result.append(item)
@@ -169,6 +169,12 @@ def semantic_ceiling_mask(labels):
     h,w=raw.shape;area=np.count_nonzero(raw)/(h*w)
     if area<.018 or area>.62:return None
     raw=cv2.morphologyEx(raw,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    # Ceiling fixtures are holes in a ceiling, never editable wall pixels.
+    contours,_=cv2.findContours(raw,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    filled=np.zeros_like(raw)
+    for contour in contours:
+        if cv2.contourArea(contour)>raw.size*.004:cv2.drawContours(filled,[contour],-1,255,cv2.FILLED)
+    raw=np.maximum(raw,filled)
     return raw
 def surface_ownership(surfaces,masks,guard,ceiling):
     """Assign every editable pixel to one surface ID or to protected background."""
@@ -310,7 +316,7 @@ def analyze(image,surfaces,base):
         m=o["mask"];label=o["label"]
         if o["surface"]:
             p=next((s for s in surfaces if s["type"]=="floor"),None)
-            if p is not None:
+            if p is not None and o["label"]=="floor":
                 old=polygon_mask(p["poly"],h,w)>0;new=m>127;inter=np.count_nonzero(old&new)
                 if inter/max(1,new.sum())>.72 and inter/max(1,old.sum())>.30:floor_mask=m if floor_mask is None else np.maximum(floor_mask,m)
             continue
