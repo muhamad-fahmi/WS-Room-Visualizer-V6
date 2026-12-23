@@ -83,9 +83,14 @@ assert.equal(faces.surfaces[0].confidence, "depth-and-line");
 console.log(
   "V7 depth-normal wall split: two faces require depth and a vertical architectural line.",
 );
-const threeFaces = globalThis.WSGeometry.splitWalls(singleWall, depth, w, h, [
-  [0.5, 0, 0.5, 0.7],
-  [0.75, 0, 0.75, 0.7],
+const threeFaceDepth = new Float32Array(w * h);
+for (let y = 0; y < h; y++)
+  for (let x = 0; x < w; x++)
+    threeFaceDepth[y * w + x] =
+      x < w / 3 ? x * 0.002 : x < (w * 2) / 3 ? 0.42 + (x - w / 3) * 0.0003 : 0.08 + (x - (w * 2) / 3) * 0.002;
+const threeFaces = globalThis.WSGeometry.splitWalls(singleWall, threeFaceDepth, w, h, [
+  [1 / 3, 0, 1 / 3, 0.7],
+  [2 / 3, 0, 2 / 3, 0.7],
 ]);
 assert(threeFaces.applied);
 assert.equal(threeFaces.surfaces.length, 3);

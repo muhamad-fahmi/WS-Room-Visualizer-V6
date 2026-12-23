@@ -369,12 +369,27 @@
         }
         return out;
     }
-    function verticalSupport(segments, x) {
+    function architecturalVerticalSupport(segments, x, wall) {
+        let top = 1,
+            bottom = 0;
+        for (let y = 0; y <= 1; y += 0.01)
+            if (contains([x, y], wall.poly)) {
+                top = Math.min(top, y);
+                bottom = Math.max(bottom, y);
+            }
+        const wallHeight = bottom - top;
+        if (wallHeight < 0.3) return false;
         return segments.some((s) => {
-            let dx = Math.abs(s[2] - s[0]),
-                dy = Math.abs(s[3] - s[1]),
+            const dx = Math.abs(s[2] - s[0]),
+                y0 = Math.min(s[1], s[3]),
+                y1 = Math.max(s[1], s[3]),
                 mid = (s[0] + s[2]) * 0.5;
-            return dy > dx * 2.5 && dy > 0.12 && Math.abs(mid - x) < 0.035;
+            return (
+                dx < 0.025 &&
+                Math.abs(mid - x) < 0.035 &&
+                y0 <= top + wallHeight * 0.12 &&
+                y1 >= bottom - wallHeight * 0.12
+            );
         });
     }
     function clipX(poly, x, keepLeft) {
@@ -569,35 +584,31 @@
                     (Math.abs(leftNx) < 0.1 && Math.abs(rightNx) > 0.22);
 
                 if (diff > 0.28 && (signFlip || obliqueToFlat)) {
-                    const hasLine = verticalSupport(segments, x / w);
+                    const hasLine = architecturalVerticalSupport(
+                        segments,
+                        x / w,
+                        wall,
+                    );
                     const localJump = Math.abs(avg[x + 2] - avg[x - 2]);
-                    candidates.push({
-                        x,
-                        score: diff * 2 + localJump + (hasLine ? 0.5 : 0),
-                    });
+                    if (hasLine || (diff > 0.48 && signFlip))
+                        candidates.push({
+                            x,
+                            score: diff * 2 + localJump + (hasLine ? 0.5 : 0),
+                        });
                 }
             }
 
-            // Depth can miss a shallow corner. A long vertical architectural
-            // line spanning the existing wall is independent evidence for a
-            // face boundary, so keep it as a lower-ranked candidate.
             for (const s of segments) {
-                const dx = Math.abs(s[2] - s[0]),
-                    dy = Math.abs(s[3] - s[1]),
-                    x = (s[0] + s[2]) * 0.5,
-                    y0 = Math.min(s[1], s[3]),
-                    y1 = Math.max(s[1], s[3]);
-                if (dx > 0.025 || dy < 0.22 || x < 0.12 || x > 0.88)
+                const x = Math.round(((s[0] + s[2]) * 0.5) * w);
+                if (
+                    x <= win ||
+                    x >= w - win ||
+                    !architecturalVerticalSupport(segments, x / w, wall) ||
+                    candidates.some((c) => Math.abs(c.x - x) < minGap * 0.5)
+                )
                     continue;
-                let span = 0,
-                    covered = 0;
-                for (let y = 0; y < 1; y += 0.01) {
-                    if (!contains([x, y], wall.poly)) continue;
-                    span++;
-                    if (y >= y0 - 0.015 && y <= y1 + 0.015) covered++;
-                }
-                if (span && covered / span > 0.62)
-                    candidates.push({ x: Math.round(x * w), score: 0.55 + dy });
+                const diff = Math.abs(avg[x - win] - avg[x + win]);
+                candidates.push({ x, score: diff * 2 + 0.5 });
             }
 
             // 3. Ambil maksimal 2 sudut (= maksimal 3 face dinding)
