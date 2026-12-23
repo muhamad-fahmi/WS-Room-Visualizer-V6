@@ -24,12 +24,42 @@ const progress = (name) => (x) => {
         send('progress', { stage: name, percent: Math.round(x.progress || 0) });
 };
 
-const FLOOR_LABELS = new Set(['floor', 'rug', 'carpet']);
+const FLOOR_LABELS = new Set(['floor']);
 const WALL_LABELS = new Set(['wall']);
 const COUNTER_LABELS = new Set(['countertop', 'counter', 'kitchen island']);
 const OBJECT_LABELS = new Set([
-    'toilet', 'sink', 'mirror', 'door', 'windowpane', 'cabinet', 'shelf',
-    'faucet', 'bathtub', 'shower', 'table', 'chair', 'sofa', 'bed', 'plant',
+    'toilet',
+    'sink',
+    'mirror',
+    'door',
+    'windowpane',
+    'cabinet',
+    'shelf',
+    'faucet',
+    'bathtub',
+    'shower',
+    'table',
+    'chair',
+    'sofa',
+    'bed',
+    'plant',
+    'seat',
+    'armchair',
+    'wardrobe',
+    'chest of drawers',
+    'screen door',
+    'refrigerator',
+    'washer',
+    'oven',
+    'stool',
+    'bench',
+    'curtain',
+    'blind',
+    'light',
+    'lamp',
+    'chandelier',
+    'painting',
+    'picture',
 ]);
 const CEILING_LABELS = new Set(['ceiling']);
 
@@ -101,16 +131,75 @@ async function setup() {
  * Segmentasi Semantik ADE20K dengan proteksi margin objek 2px agar tepi bersih
  */
 async function segmentSemanticADE20K(img, w, h) {
-    stage('SegFormer-B0 ADE20K · memetakan dinding, lantai & objek interior…');
+    stage('SegFormer-B2 ADE20K · memetakan dinding, lantai & objek interior…');
     const pipe = await runtime.pipeline(
         'image-segmentation',
-        'Xenova/segformer-b0-finetuned-ade-512-512',
+        'Xenova/segformer-b2-finetuned-ade-512-512',
         { progressCallback: progress('SegFormer ADE20K') },
     );
 
-    stage('SegFormer-B0 ADE20K · memproses mask bersih…');
+    stage('SegFormer-B2 ADE20K · memproses mask bersih…');
     const results = await pipe(img);
     if (cancelled.has(taskId)) return null;
+
+    console.log('[SEMANTIC INPUT]', {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        dataLength: img.data.length,
+    });
+
+    console.log('[SEMANTIC MODEL CONFIG]', {
+        modelType: pipe.model?.config?.model_type,
+        numLabels: pipe.model?.config?.num_labels,
+        id2label: pipe.model?.config?.id2label,
+    });
+
+    console.log(
+        '[SEMANTIC PROCESSOR]',
+        pipe.processor?.config ?? pipe.processor?.image_processor?.config,
+    );
+
+    console.table(
+        results.map((seg) => ({
+            label: seg.label,
+            score: seg.score,
+            width: seg.mask.width,
+            height: seg.mask.height,
+            channels: seg.mask.channels,
+        })),
+    );
+
+    console.table(
+        results.map((seg) => {
+            const data = seg.mask.data;
+
+            let min = 255;
+            let max = 0;
+            let active = 0;
+            let above110 = 0;
+
+            for (let i = 0; i < data.length; i++) {
+                const v = data[i];
+
+                if (v < min) min = v;
+                if (v > max) max = v;
+                if (v > 0) active++;
+                if (v >= 110) above110++;
+            }
+
+            return {
+                label: seg.label,
+                width: seg.mask.width,
+                height: seg.mask.height,
+                channels: seg.mask.channels,
+                min,
+                max,
+                active,
+                above110,
+            };
+        }),
+    );
 
     const bestScore = new Float32Array(w * h);
     const classMap = new Uint8Array(w * h); // 0=guard, 1=floor, 2=wall, 3=counter
@@ -118,7 +207,11 @@ async function segmentSemanticADE20K(img, w, h) {
     const objectMask = new Uint8Array(w * h);
 
     for (const seg of results) {
-        const label = (seg.label || '').toLowerCase();
+        const label = String(seg.label || '')
+            .toLowerCase()
+            .trim()
+            .replace(/[_-]+/g, ' ')
+            .replace(/\s+/g, ' ');
         const mw = seg.mask.width;
         const mh = seg.mask.height;
         const resized = resizeMaskNearest(seg.mask.data, mw, mh, w, h);
@@ -324,15 +417,22 @@ function removeThinVerticalNoise(mask, w, h, minNeighbours = 3) {
 
 function cleanPlanarMask(mask, w, h, kind) {
     const filtered = removeThinVerticalNoise(mask, w, h);
-    const repaired = close(filtered, w, h, Math.max(1, Math.round(Math.min(w, h) * 0.003)));
+    const repaired = close(
+        filtered,
+        w,
+        h,
+        Math.max(1, Math.round(Math.min(w, h) * 0.003)),
+    );
     const parts = components(repaired, w, h);
     if (!parts.length) return repaired;
     const largest = Math.max(...parts.map((part) => part.area));
-    const minArea = Math.max(w * h * (kind === 'floor' ? 0.006 : 0.003), largest * 0.025);
+    const minArea = Math.max(
+        w * h * (kind === 'floor' ? 0.006 : 0.003),
+        largest * 0.025,
+    );
     const out = new Uint8Array(repaired.length);
     for (const part of parts)
-        if (part.area >= minArea)
-            for (const i of part.indices) out[i] = 255;
+        if (part.area >= minArea) for (const i of part.indices) out[i] = 255;
     return out;
 }
 
@@ -388,14 +488,22 @@ function architecturalBoundary(samples, lines, w, h) {
         }
         const [x0, y0, x1, y1] = best.line;
         const t = (x / w - x0) / (x1 - x0);
-        out[x] = t >= 0 && t <= 1 ? Math.round((y0 + (y1 - y0) * t) * h) : samples[x];
+        out[x] =
+            t >= 0 && t <= 1
+                ? Math.round((y0 + (y1 - y0) * t) * h)
+                : samples[x];
     }
     return out;
 }
 
 function repairWallPlane(mask, ceilingMask, counterMask, lines, w, h) {
     const out = mask.slice();
-    const top = architecturalBoundary(semanticBoundary(ceilingMask, w, h, false), lines, w, h);
+    const top = architecturalBoundary(
+        semanticBoundary(ceilingMask, w, h, false),
+        lines,
+        w,
+        h,
+    );
     for (let x = 0; x < w; x++) {
         let bottom = -1;
         for (let y = h - 1; y >= 0; y--)
@@ -411,7 +519,12 @@ function repairWallPlane(mask, ceilingMask, counterMask, lines, w, h) {
 }
 
 function repairFloorPlane(floorMask, guardMask, lines, w, h) {
-    const top = architecturalBoundary(semanticBoundary(floorMask, w, h, true), lines, w, h);
+    const top = architecturalBoundary(
+        semanticBoundary(floorMask, w, h, true),
+        lines,
+        w,
+        h,
+    );
     const out = floorMask.slice();
     for (let x = 0; x < w; x++) {
         if (top[x] < 0) continue;
@@ -503,13 +616,12 @@ function estimateQuadFromMask(mask, w, h, type) {
 
 function buildSurfaceObject(mask, w, h, type, name) {
     const quad = estimateQuadFromMask(mask, w, h, type);
-    // Gunakan poly penuh [0..1] agar makeMask() di app.js tidak memotong raster mask lantai/dinding
-    const poly = [
-        [0, 0],
-        [1, 0],
-        [1, 1],
-        [0, 1],
-    ];
+
+    const poly = quad.map(([x, y]) => [
+        Math.max(0, Math.min(1, x)),
+        Math.max(0, Math.min(1, y)),
+    ]);
+
     return {
         name,
         type,
@@ -522,11 +634,20 @@ function buildSurfaceObject(mask, w, h, type, name) {
                 : type === 'countertop'
                   ? [1.8, 0.8]
                   : [3.2, 2.6],
-        raster: { w, h, data: encode(mask) },
+        raster: {
+            w,
+            h,
+            data: encode(mask),
+        },
     };
 }
 
 onmessage = async (e) => {
+    console.log('[SEG WORKER] Received message', {
+        kind: e.data.kind,
+        id: e.data.id,
+    });
+
     if (e.data.kind === 'cloud-hints') {
         if (e.data.id === taskId) cloudHints.push(...(e.data.objects || []));
         return;
@@ -566,39 +687,79 @@ onmessage = async (e) => {
         if (cancelled.has(taskId)) return;
         const lines = imageLines(rgba, w, h);
 
-        const trimmedWallMask = trimCeilingFromWallMask(
-            sem.wallMask,
-            sem.ceilingMask,
-            depth,
-            rgba,
-            w,
-            h,
-        );
-        const repairedWall = repairWallPlane(
-            cleanPlanarMask(
-                trimmedWallMask,
-                w,
-                h,
-                'wall',
-            ),
-            sem.ceilingMask,
-            sem.counterMask,
-            lines,
-            w,
-            h,
-        );
-        let cleanWallMask = repairedWall.mask;
+        function countMaskPixels(mask) {
+            if (!mask) return -1;
 
-        const repairedFloor = repairFloorPlane(
-            sem.floorMask,
-            sem.guardMask,
-            lines,
-            w,
-            h,
-        );
-        const cleanFloorMask = cleanPlanarMask(repairedFloor.mask, w, h, 'floor');
-        for (let i = 0; i < cleanWallMask.length; i++)
-            if (cleanFloorMask[i]) cleanWallMask[i] = 0;
+            let count = 0;
+
+            for (let i = 0; i < mask.length; i++) {
+                if (mask[i] > 0) count++;
+            }
+
+            return count;
+        }
+
+        console.table({
+            wall: countMaskPixels(sem.wallMask),
+            floor: countMaskPixels(sem.floorMask),
+            ceiling: countMaskPixels(sem.ceilingMask),
+            counter: countMaskPixels(sem.counterMask),
+            object: countMaskPixels(sem.objectMask),
+            guard: countMaskPixels(sem.guardMask),
+        });
+
+        const totalPixels = w * h;
+
+        const semanticQuality = {
+            wallRatio: countMaskPixels(sem.wallMask) / totalPixels,
+
+            floorRatio: countMaskPixels(sem.floorMask) / totalPixels,
+
+            ceilingRatio: countMaskPixels(sem.ceilingMask) / totalPixels,
+
+            objectRatio: countMaskPixels(sem.objectMask) / totalPixels,
+        };
+
+        const suspiciousSegmentation =
+            semanticQuality.wallRatio > 0.95 &&
+            semanticQuality.floorRatio < 0.005 &&
+            semanticQuality.ceilingRatio < 0.005;
+
+        console.table(semanticQuality);
+
+        if (suspiciousSegmentation) {
+            console.warn(
+                '[SEMANTIC QUALITY] Suspicious wall dominance',
+                semanticQuality,
+            );
+        }
+
+        stats.semanticQuality = semanticQuality;
+        stats.suspiciousSegmentation = suspiciousSegmentation;
+
+        // Preserve semantic geometry before wall splitting.
+        const trimmedWallMask = new Uint8Array(sem.wallMask);
+
+        const cleanWallMask = new Uint8Array(sem.wallMask);
+        const cleanFloorMask = new Uint8Array(sem.floorMask);
+
+        for (let i = 0; i < w * h; i++) {
+            const protectedPixel =
+                sem.guardMask[i] || sem.objectMask[i] || sem.counterMask[i];
+
+            // Ceiling must never receive wall material.
+            if (sem.ceilingMask[i] || protectedPixel) {
+                cleanWallMask[i] = 0;
+                cleanFloorMask[i] = 0;
+                trimmedWallMask[i] = 0;
+                continue;
+            }
+
+            // Prevent overlapping surface masks.
+            if (cleanFloorMask[i]) {
+                cleanWallMask[i] = 0;
+            }
+        }
 
         const surfaces = [];
         let floorPx = 0;
@@ -637,12 +798,57 @@ onmessage = async (e) => {
             lines,
         );
         const discoveredSurfaces = splitResult.surfaces;
+        console.log('[WS Geometry Debug]', {
+            imageSize: { w, h },
+            depthAvailable: !!depth,
+            detectedLines: lines.length,
+            inputSurfaces: surfaces.map((s) => ({
+                name: s.name,
+                type: s.type,
+                poly: s.poly,
+                quad: s.quad,
+            })),
+            outputSurfaces: discoveredSurfaces.map((s) => ({
+                name: s.name,
+                type: s.type,
+                poly: s.poly,
+                quad: s.quad,
+            })),
+            splitResult,
+        });
+
+        console.log('[Geometry Split]', {
+            wallCount: discoveredSurfaces.filter((s) => s.type === 'wall')
+                .length,
+
+            ceilingPixels: sem.ceilingMask.reduce(
+                (sum, value) => sum + (value ? 1 : 0),
+                0,
+            ),
+
+            surfaces: discoveredSurfaces.map((s) => ({
+                name: s.name,
+                type: s.type,
+                poly: s.poly,
+                quad: s.quad,
+                rasterSize: s.raster ? [s.raster.w, s.raster.h] : null,
+            })),
+        });
 
         stats.wallFaces = discoveredSurfaces.filter(
             (s) => s.type === 'wall',
         ).length;
 
-        send('planes', { surfaces: discoveredSurfaces });
+        console.log('[WORKER] Sending planes', taskId);
+
+        send('planes', {
+            surfaces: discoveredSurfaces,
+        });
+
+        console.log('[WORKER] Starting refinement', {
+            taskId,
+            cancelled: cancelled.has(taskId),
+        });
 
         const refined = globalThis.WSRefine.refine(
             rgba,
@@ -655,20 +861,50 @@ onmessage = async (e) => {
         );
         stats.refinedObjects = refined.stats.refinedObjects;
         stats.objectCandidates = sem.objects.length;
-        stats.objectMaskPixels = sem.objectMask.reduce((sum, value) => sum + (value ? 1 : 0), 0);
-        const guardPayload = { w, h, data: encode(refined.guard) };
+        stats.objectMaskPixels = sem.objectMask.reduce(
+            (sum, value) => sum + (value ? 1 : 0),
+            0,
+        );
+        const finalGuard = new Uint8Array(refined.guard);
+
+        for (let i = 0; i < w * h; i++) {
+            if (sem.ceilingMask[i]) {
+                finalGuard[i] = 255;
+            }
+        }
+
+        const guardPayload = {
+            w,
+            h,
+            data: encode(finalGuard),
+        };
+        console.log('[WORKER] Refinement completed', {
+            taskId,
+            cancelled: cancelled.has(taskId),
+        });
+
         send('done', {
             guard: guardPayload,
             authority: guardPayload,
             objects: [...inputObjects, ...sem.objects],
             stages: {
-                semantic: { wall: encode(sem.wallMask), floor: encode(sem.floorMask), ceiling: encode(sem.ceilingMask) },
+                semantic: {
+                    wall: encode(sem.wallMask),
+                    floor: encode(sem.floorMask),
+                    ceiling: encode(sem.ceilingMask),
+                },
                 ceilingTrim: encode(trimmedWallMask),
-                repaired: { wall: encode(cleanWallMask), floor: encode(cleanFloorMask) },
+                repaired: {
+                    wall: encode(cleanWallMask),
+                    floor: encode(cleanFloorMask),
+                },
             },
             stats,
         });
     } catch (err) {
+        console.error('[SEG WORKER ERROR]', err);
+        console.error('[SEG WORKER STACK]', err?.stack);
+        console.error('[SEG WORKER MESSAGE]', err?.message);
         stats.localError = String(err?.message || err).slice(0, 240);
         send('error', {
             stats,
