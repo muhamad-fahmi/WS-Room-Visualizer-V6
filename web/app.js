@@ -466,7 +466,7 @@ let products = specs,
   busy = false,
   activeGroup = null,
   roomFilter = "All",
-  engine = "sam",
+  engine = "pro",
   cfSession = null,
   cfEnv = false,
   segWorker = null,
@@ -2740,7 +2740,7 @@ function runSam(ticket) {
         holes: s.holes || [],
         seed: s.seed || WSDetection.bestSeed(s.poly, s.holes || [], s.type),
     }));
-    let objects = room.objects?.filter((o) => o.source !== 'cv') || [];
+    let objects = room.objects || [];
     segTimer = setTimeout(() => {
         if (ticket === roomTicket) {
             cancelSeg();
@@ -2832,6 +2832,8 @@ function runSam(ticket) {
             if (v.kind === 'done') {
                 cancelSeg();
                 analysisPending.local = false;
+                if (engine === 'pro' && v.objects.length)
+                    refineSam2Guard(ticket, v.objects, ids);
                 if (cloudState === 'running')
                     analysisStatus(
                         'Mask lokal tersedia · Cloudflare masih menganalisis foto…',
@@ -2867,6 +2869,62 @@ function runSam(ticket) {
         'image/jpeg',
         0.96,
     );
+}
+async function refineSam2Guard(ticket, objects, ids) {
+    try {
+        analysisStatus('SAM2 · menyempurnakan kontur objek terdeteksi…', true);
+        const body = {
+            image: prepareSmallImage(roomImage, 1280).toDataURL(
+                'image/jpeg',
+                0.96,
+            ),
+            objects: objects.slice(0, 12),
+            surfaces: room.surfaces.map(({ type, poly, quad, meters, holes }) => ({
+                type,
+                poly,
+                quad,
+                meters,
+                holes,
+            })),
+        };
+        const response = await fetch('/api/vision/analyze', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(1200000),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw Error(result.error || 'SAM2 gagal');
+        if (ticket !== roomTicket) return;
+        if (result.guard)
+            setGuard(result.objects, result.guard, ids, 'sam', result.authority);
+        lastLocalStats = {
+            ...lastLocalStats,
+            requestedEngine: 'pro',
+            actualEngine: 'segformer-ade20k + depth-anything-v2 + sam2',
+            sam2: result.stats,
+        };
+        reportDiagnostic();
+        analysisStatus(
+            'SAM2 · ' +
+                (result.stats?.acceptedObjects || 0) +
+                ' mask objek tervalidasi diterapkan.',
+            false,
+            'confirmed',
+        );
+    } catch (error) {
+        if (ticket !== roomTicket) return;
+        lastLocalStats = {
+            ...lastLocalStats,
+            sam2Error: String(error.message).slice(0, 160),
+        };
+        reportDiagnostic();
+        analysisStatus(
+            'SAM2 tidak tersedia; guard lokal dipertahankan.',
+            false,
+            'error',
+        );
+    }
 }
 function applyCloudPlanes(result) {
     const hybrid = WSDetection.mergeCloudSurfaces(

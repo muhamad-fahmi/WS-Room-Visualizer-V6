@@ -535,7 +535,7 @@ onmessage = async (e) => {
         return;
     }
 
-    const { id, image } = e.data;
+    const { id, image, objects: inputObjects = [] } = e.data;
     taskId = id;
     cloudHints = [];
 
@@ -660,7 +660,7 @@ onmessage = async (e) => {
         send('done', {
             guard: guardPayload,
             authority: guardPayload,
-            objects: sem.objects,
+            objects: [...inputObjects, ...sem.objects],
             stats,
         });
     } catch (err) {
