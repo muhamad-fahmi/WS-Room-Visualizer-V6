@@ -337,10 +337,6 @@ function repairWallPlane(mask, ceilingMask, counterMask, w, h) {
     const out = mask.slice();
     const fallbackTop = Math.floor(h * 0.16);
     for (let x = 0; x < w; x++) {
-        let ceilingBottom = -1;
-        for (let y = 0; y < Math.floor(h * 0.48); y++)
-            if (ceilingMask[y * w + x]) ceilingBottom = y;
-
         let wallBottom = -1;
         for (let y = h - 1; y >= Math.floor(h * 0.5); y--)
             if (mask[y * w + x]) {
@@ -349,11 +345,11 @@ function repairWallPlane(mask, ceilingMask, counterMask, w, h) {
             }
         if (wallBottom < 0) continue;
 
-        const top = ceilingBottom >= 0 ? ceilingBottom + 1 : fallbackTop;
+        const top = fallbackTop;
         if (wallBottom - top < h * 0.22) continue;
         for (let y = top; y <= wallBottom; y++) {
             const i = y * w + x;
-            if (!ceilingMask[i] && !counterMask[i]) out[i] = 255;
+            if (!counterMask[i]) out[i] = 255;
         }
     }
     return out;

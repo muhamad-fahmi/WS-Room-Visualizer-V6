@@ -2725,7 +2725,7 @@ function runSam(ticket) {
         true,
         cloudState === 'failed' ? 'error' : '',
     );
-    const w = (segWorker = new Worker('seg-worker.js?v=12', {
+    const w = (segWorker = new Worker('seg-worker.js?v=13', {
         type: 'module',
     }));
 
