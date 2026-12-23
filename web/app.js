@@ -2641,6 +2641,7 @@ function applyGeometry(v, ids) {
 function applyDiscoveredPlanes(planes, ids) {
     if (
         !room?.custom ||
+        room.cloudPlanesApplied ||
         editing ||
         !Array.isArray(planes) ||
         !planes.length ||
@@ -2820,6 +2821,7 @@ function runSam(ticket) {
                 debugPlanes();
             }
         } else if (v.kind === 'guard' || v.kind === 'done') {
+            if (v.stages) room.debugMasks = { ...v.stages, final: v.guard };
             setGuard(v.objects, v.guard, ids, 'local', v.authority || null);
             analysisStatus(
                 prefix +
@@ -2936,6 +2938,7 @@ function applyCloudPlanes(result) {
         result,
     );
     if (!hybrid.accepted.length) return hybrid;
+    room.cloudPlanesApplied = true;
     const activeId = currentSurface()?.id;
     room.surfaces = hybrid.surfaces.map((s) => ({
         ...s,
@@ -3235,6 +3238,8 @@ async function analyzeCustom(keep = false) {
     cloudState = 'not-run';
     lastPhotoDiagnostic = null;
     lastLocalStats = null;
+    room.cloudPlanesApplied = false;
+    room.debugMasks = null;
     setAnalysisGate(true, 'Menyiapkan foto untuk pemindaian…');
     setEngineUI();
     analysisStatus('Mendeteksi garis dan bidang ruangan…', true);

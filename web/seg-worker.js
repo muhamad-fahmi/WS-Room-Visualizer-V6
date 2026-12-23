@@ -165,6 +165,7 @@ async function segmentSemanticADE20K(img, w, h) {
     const floorMask = new Uint8Array(w * h);
     const wallMask = new Uint8Array(w * h);
     const counterMask = new Uint8Array(w * h);
+    const ceilingMask = new Uint8Array(w * h);
     const guardMask = new Uint8Array(w * h);
 
     for (let i = 0; i < w * h; i++) {
@@ -177,7 +178,8 @@ async function segmentSemanticADE20K(img, w, h) {
         } else if (c === 3) {
             counterMask[i] = 255;
         }
-        if (c === 3 || c === 4 || objectMask[i]) {
+        if (c === 4) ceilingMask[i] = 255;
+        if (c === 3 || objectMask[i]) {
             guardMask[i] = 255;
         }
     }
@@ -186,6 +188,7 @@ async function segmentSemanticADE20K(img, w, h) {
         floorMask,
         wallMask,
         counterMask,
+        ceilingMask,
         guardMask,
         objects: detectedObjects,
         objectMask,
@@ -333,91 +336,89 @@ function cleanPlanarMask(mask, w, h, kind) {
     return out;
 }
 
-function repairWallPlane(mask, ceilingMask, counterMask, w, h) {
-    const out = mask.slice();
-    const fallbackTop = Math.floor(h * 0.16);
-    for (let x = 0; x < w; x++) {
-        let wallBottom = -1;
-        for (let y = h - 1; y >= Math.floor(h * 0.5); y--)
-            if (mask[y * w + x]) {
-                wallBottom = y;
-                break;
-            }
-        if (wallBottom < 0) continue;
-
-        const top = fallbackTop;
-        if (wallBottom - top < h * 0.22) continue;
-        for (let y = top; y <= wallBottom; y++) {
-            const i = y * w + x;
-            if (!counterMask[i]) out[i] = 255;
-        }
-    }
-    return out;
+function median(values) {
+    const sorted = values.filter((value) => value >= 0).sort((a, b) => a - b);
+    return sorted.length ? sorted[(sorted.length / 2) | 0] : -1;
 }
 
-/**
- * Lengkapi area lantai HANYA di zona bawah (y > 58% tinggi foto)
- */
-function completeFloorBelowWalls(floorMask, wallMask, guardMask, w, h) {
-    const out = floorMask.slice();
-    const minFloorY = Math.floor(h * 0.55);
-    for (let x = 0; x < w; x++) {
-        let lowestWallY = -1;
-        for (let y = h - 1; y >= minFloorY; y--) {
-            if (wallMask[y * w + x]) {
-                lowestWallY = y;
-                break;
-            }
-        }
-        if (lowestWallY < 0) continue;
-
-        for (let y = lowestWallY + 1; y < h; y++) {
-            const i = y * w + x;
-            if (!guardMask[i] && !wallMask[i]) {
-                out[i] = 255;
-            }
-        }
-    }
-    return out;
-}
-
-function repairFloorPlane(floorMask, wallMask, guardMask, w, h) {
-    const top = new Int32Array(w);
-    top.fill(-1);
-    const candidates = [];
-    const minFloorY = Math.floor(h * 0.55);
+function semanticBoundary(mask, w, h, fromTop) {
+    const out = new Int32Array(w);
+    out.fill(-1);
     for (let x = 0; x < w; x++)
-        for (let y = minFloorY; y < h; y++)
-            if (floorMask[y * w + x]) {
-                top[x] = y;
-                candidates.push(y);
+        for (let n = 0; n < h; n++) {
+            const y = fromTop ? n : h - 1 - n;
+            if (mask[y * w + x]) {
+                out[x] = y;
                 break;
             }
-    candidates.sort((a, b) => a - b);
-    const fallback = candidates.length
-        ? candidates[Math.floor(candidates.length * 0.5)]
-        : Math.floor(h * 0.82);
-    const out = new Uint8Array(w * h);
+        }
+    return out;
+}
+
+function architecturalBoundary(samples, lines, w, h) {
+    const semanticMedian = median([...samples]);
+    if (semanticMedian < 0) return samples;
+    let best = null;
+    for (const line of lines) {
+        const dx = line[2] - line[0],
+            dy = line[3] - line[1];
+        if (Math.abs(dx) < 0.2 || Math.abs(dy / dx) > 0.35) continue;
+        let support = 0,
+            error = 0;
+        for (let x = 0; x < w; x++) {
+            const t = (x / w - line[0]) / dx;
+            if (t < 0 || t > 1 || samples[x] < 0) continue;
+            support++;
+            error += Math.abs(line[1] + t * dy - samples[x] / h);
+        }
+        if (support < w * 0.15) continue;
+        const score = support / (1 + error * 18);
+        if (!best || score > best.score) best = { line, score };
+    }
+    const out = new Int32Array(w);
     for (let x = 0; x < w; x++) {
-        let sum = 0,
-            count = 0;
-        for (let dx = -18; dx <= 18; dx++) {
-            const xx = x + dx;
-            if (xx >= 0 && xx < w && top[xx] >= 0) {
-                sum += top[xx];
-                count++;
+        if (!best) {
+            const nearby = [];
+            for (let dx = -14; dx <= 14; dx++) {
+                const xx = x + dx;
+                if (xx >= 0 && xx < w) nearby.push(samples[xx]);
             }
+            out[x] = median(nearby);
+            continue;
         }
-        const boundary = Math.max(
-            minFloorY,
-            Math.min(h - 1, Math.round(count ? sum / count : fallback)),
-        );
-        for (let y = boundary; y < h; y++) {
-            const i = y * w + x;
-            if (!guardMask[i]) out[i] = 255;
-        }
+        const [x0, y0, x1, y1] = best.line;
+        const t = (x / w - x0) / (x1 - x0);
+        out[x] = t >= 0 && t <= 1 ? Math.round((y0 + (y1 - y0) * t) * h) : samples[x];
     }
     return out;
+}
+
+function repairWallPlane(mask, ceilingMask, counterMask, lines, w, h) {
+    const out = mask.slice();
+    const top = architecturalBoundary(semanticBoundary(ceilingMask, w, h, false), lines, w, h);
+    for (let x = 0; x < w; x++) {
+        let bottom = -1;
+        for (let y = h - 1; y >= 0; y--)
+            if (mask[y * w + x]) {
+                bottom = y;
+                break;
+            }
+        if (top[x] < 0 || bottom <= top[x]) continue;
+        for (let y = top[x] + 1; y <= bottom; y++)
+            if (!counterMask[y * w + x]) out[y * w + x] = 255;
+    }
+    return { mask: out, boundary: top };
+}
+
+function repairFloorPlane(floorMask, guardMask, lines, w, h) {
+    const top = architecturalBoundary(semanticBoundary(floorMask, w, h, true), lines, w, h);
+    const out = floorMask.slice();
+    for (let x = 0; x < w; x++) {
+        if (top[x] < 0) continue;
+        for (let y = top[x]; y < h; y++)
+            if (!guardMask[y * w + x]) out[y * w + x] = 255;
+    }
+    return { mask: out, boundary: top };
 }
 
 function estimateQuadFromMask(mask, w, h, type) {
@@ -563,39 +564,39 @@ onmessage = async (e) => {
         const depth = await getDepth(img);
         stats.depth = !!depth;
         if (cancelled.has(taskId)) return;
+        const lines = imageLines(rgba, w, h);
 
-        let cleanWallMask = repairWallPlane(
+        const trimmedWallMask = trimCeilingFromWallMask(
+            sem.wallMask,
+            sem.ceilingMask,
+            depth,
+            rgba,
+            w,
+            h,
+        );
+        const repairedWall = repairWallPlane(
             cleanPlanarMask(
-                trimCeilingFromWallMask(
-                    sem.wallMask,
-                    sem.guardMask,
-                    depth,
-                    rgba,
-                    w,
-                    h,
-                ),
+                trimmedWallMask,
                 w,
                 h,
                 'wall',
             ),
-            sem.guardMask,
+            sem.ceilingMask,
             sem.counterMask,
+            lines,
             w,
             h,
         );
+        let cleanWallMask = repairedWall.mask;
 
-        const cleanFloorMask = cleanPlanarMask(
-            repairFloorPlane(
-                sem.floorMask,
-                cleanWallMask,
-                sem.guardMask,
-                w,
-                h,
-            ),
+        const repairedFloor = repairFloorPlane(
+            sem.floorMask,
+            sem.guardMask,
+            lines,
             w,
             h,
-            'floor',
         );
+        const cleanFloorMask = cleanPlanarMask(repairedFloor.mask, w, h, 'floor');
         for (let i = 0; i < cleanWallMask.length; i++)
             if (cleanFloorMask[i]) cleanWallMask[i] = 0;
 
@@ -628,7 +629,6 @@ onmessage = async (e) => {
             buildSurfaceObject(cleanWallMask, w, h, 'wall', 'Wall 1/1'),
         );
 
-        const lines = imageLines(rgba, w, h);
         const splitResult = globalThis.WSGeometry.splitWalls(
             surfaces,
             depth,
@@ -661,6 +661,11 @@ onmessage = async (e) => {
             guard: guardPayload,
             authority: guardPayload,
             objects: [...inputObjects, ...sem.objects],
+            stages: {
+                semantic: { wall: encode(sem.wallMask), floor: encode(sem.floorMask), ceiling: encode(sem.ceilingMask) },
+                ceilingTrim: encode(trimmedWallMask),
+                repaired: { wall: encode(cleanWallMask), floor: encode(cleanFloorMask) },
+            },
             stats,
         });
     } catch (err) {
