@@ -578,6 +578,28 @@
                 }
             }
 
+            // Depth can miss a shallow corner. A long vertical architectural
+            // line spanning the existing wall is independent evidence for a
+            // face boundary, so keep it as a lower-ranked candidate.
+            for (const s of segments) {
+                const dx = Math.abs(s[2] - s[0]),
+                    dy = Math.abs(s[3] - s[1]),
+                    x = (s[0] + s[2]) * 0.5,
+                    y0 = Math.min(s[1], s[3]),
+                    y1 = Math.max(s[1], s[3]);
+                if (dx > 0.025 || dy < 0.22 || x < 0.12 || x > 0.88)
+                    continue;
+                let span = 0,
+                    covered = 0;
+                for (let y = 0; y < 1; y += 0.01) {
+                    if (!contains([x, y], wall.poly)) continue;
+                    span++;
+                    if (y >= y0 - 0.015 && y <= y1 + 0.015) covered++;
+                }
+                if (span && covered / span > 0.62)
+                    candidates.push({ x: Math.round(x * w), score: 0.55 + dy });
+            }
+
             // 3. Ambil maksimal 2 sudut (= maksimal 3 face dinding)
             candidates.sort((a, b) => b.score - a.score);
             const cuts = [];

@@ -2558,14 +2558,20 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
         room.localGuard = guard;
         room.localScope = authority;
     }
+    if (layer === 'sam' && guard) {
+        room.samGuard = guard;
+        room.samScope = authority;
+    }
     if (layer === 'cloud' && guard) {
         room.cloudGuard = guard;
         room.cloudScope = authority;
     }
+    const localGuard = mergeRaster(room.localGuard, room.samGuard),
+        localScope = mergeRaster(room.localScope, room.samScope);
     let layers = [
-        room.localGuard,
+        localGuard,
         room.cloudGuard,
-        room.localScope,
+        localScope,
         room.cloudScope,
         room.ceilingGuard,
     ].filter(Boolean);
@@ -2587,8 +2593,8 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
             null,
             read(room.cloudGuard),
             read(room.cloudScope),
-            read(room.localGuard),
-            read(room.localScope),
+            read(localGuard),
+            read(localScope),
             w,
             h,
         ),
@@ -3068,7 +3074,7 @@ async function runPro(ticket) {
                 v.objects,
                 v.guard,
                 experimentalPlanes && v.planes?.length ? null : ids,
-                'local',
+                'sam',
                 v.authority,
             );
         // Surface masks are a separate confidence-gated channel (not object masks).
@@ -3124,8 +3130,11 @@ async function runPro(ticket) {
             false,
             v.stats?.warnings?.length ? 'error' : 'confirmed',
         );
-        analysisPending.local = false;
-        settleAnalysis();
+        analysisStatus(
+            'SAM2 selesai · Hybrid Vision memisahkan face dinding dan lantai…',
+            true,
+        );
+        runSam(ticket);
     } catch (e) {
         if (ticket !== roomTicket) return;
         let message = String(e.message);

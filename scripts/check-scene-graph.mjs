@@ -83,3 +83,12 @@ assert.equal(faces.surfaces[0].confidence, "depth-and-line");
 console.log(
   "V7 depth-normal wall split: two faces require depth and a vertical architectural line.",
 );
+const threeFaces = globalThis.WSGeometry.splitWalls(singleWall, depth, w, h, [
+  [0.5, 0, 0.5, 0.7],
+  [0.75, 0, 0.75, 0.7],
+]);
+assert(threeFaces.applied);
+assert.equal(threeFaces.surfaces.length, 3);
+console.log(
+  "V7 wall split: a corroborating second architectural boundary produces three grouped wall faces.",
+);
