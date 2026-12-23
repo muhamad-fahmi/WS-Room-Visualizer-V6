@@ -2690,7 +2690,11 @@ function statusPrefix() {
                   ' kontur diterapkan · '
                 : 'Cloudflare respons diterima (mask belum terkonfirmasi) · '
             : cloudState === 'failed'
-              ? 'Cloudflare gagal, hasil lokal · '
+              ? 'Cloudflare gagal' +
+                (room?.cloudStats?.error
+                    ? ': ' + room.cloudStats.error.slice(0, 90)
+                    : '') +
+                ' · hasil lokal · '
               : 'Cloudflare berjalan paralel · '
         : '';
 }
@@ -3277,6 +3281,9 @@ async function analyzeCustom(keep = false) {
         if (!cloudVerified || (!cfSession && !cfEnv)) {
             cloudState = 'failed';
             cloudFailed = true;
+            room.cloudStats = {
+                error: 'Kredensial Cloudflare belum tervalidasi.',
+            };
             setEngineUI();
             runSam(ticket);
             return;
@@ -3324,9 +3331,11 @@ async function analyzeCustom(keep = false) {
             settleAnalysis();
         } catch (e) {
             if (ticket === roomTicket) {
+                const error = String(e.message).slice(0, 180);
                 cloudState = 'failed';
                 cloudFailed = true;
                 analysisPending.cloud = false;
+                room.cloudStats = { error, fallback: 'hybrid-local' };
                 setEngineUI();
                 analysisStatus(
                     'Cloudflare gagal: ' +
