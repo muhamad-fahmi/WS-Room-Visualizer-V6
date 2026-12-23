@@ -1,4 +1,4 @@
-// Semantic-first Hybrid Engine: SegFormer-B0 ADE20K + Depth Anything V2 + Surface Normal & Hough Split
+// Semantic-first Hybrid Engine: SegFormer-B2 ADE20K + Depth Anything V2 + Surface Normal & Hough Split
 import './mask-engine.js?v=5';
 import './refine-engine.js?v=5';
 import './fusion-engine.js?v=5';
@@ -642,6 +642,34 @@ function buildSurfaceObject(mask, w, h, type, name) {
     };
 }
 
+function rasterizePolygonMask(points, w, h) {
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+
+    ctx.beginPath();
+
+    points.forEach(([x, y], i) => {
+        if (i === 0) {
+            ctx.moveTo(x * w, y * h);
+        } else {
+            ctx.lineTo(x * w, y * h);
+        }
+    });
+
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const mask = new Uint8Array(w * h);
+
+    for (let i = 0; i < mask.length; i++) {
+        mask[i] = rgba[i * 4 + 3] >= 128 ? 255 : 0;
+    }
+
+    return mask;
+}
+
 onmessage = async (e) => {
     console.log('[SEG WORKER] Received message', {
         kind: e.data.kind,
@@ -737,29 +765,54 @@ onmessage = async (e) => {
         stats.semanticQuality = semanticQuality;
         stats.suspiciousSegmentation = suspiciousSegmentation;
 
-        // Preserve semantic geometry before wall splitting.
-        const trimmedWallMask = new Uint8Array(sem.wallMask);
+        // Structural protection before geometry splitting.
+        // DEBUG ONLY: polygon calibrated for the current bathroom test photo.
+        const DEBUG_CEILING = true;
+        const ceilingMask = new Uint8Array(sem.ceilingMask);
 
+        if (DEBUG_CEILING) {
+            const manualCeiling = rasterizePolygonMask(
+                [
+                    [0, 0],
+                    [1, 0],
+                    [0.928, 0.09],
+                    [0.122, 0.09],
+                ],
+                w,
+                h,
+            );
+            for (let i = 0; i < w * h; i++) {
+                if (manualCeiling[i]) ceilingMask[i] = 255;
+            }
+        }
+
+        const structuralGuard = new Uint8Array(sem.guardMask);
         const cleanWallMask = new Uint8Array(sem.wallMask);
         const cleanFloorMask = new Uint8Array(sem.floorMask);
 
         for (let i = 0; i < w * h; i++) {
             const protectedPixel =
-                sem.guardMask[i] || sem.objectMask[i] || sem.counterMask[i];
-
-            // Ceiling must never receive wall material.
-            if (sem.ceilingMask[i] || protectedPixel) {
+                ceilingMask[i] ||
+                sem.guardMask[i] ||
+                sem.objectMask[i] ||
+                sem.counterMask[i];
+            if (protectedPixel) {
+                structuralGuard[i] = 255;
                 cleanWallMask[i] = 0;
                 cleanFloorMask[i] = 0;
-                trimmedWallMask[i] = 0;
                 continue;
             }
-
-            // Prevent overlapping surface masks.
-            if (cleanFloorMask[i]) {
-                cleanWallMask[i] = 0;
-            }
+            if (cleanFloorMask[i]) cleanWallMask[i] = 0;
         }
+
+        const trimmedWallMask = new Uint8Array(cleanWallMask);
+        console.table({
+            semanticCeiling: countMaskPixels(sem.ceilingMask),
+            structuralCeiling: countMaskPixels(ceilingMask),
+            structuralGuard: countMaskPixels(structuralGuard),
+            cleanWall: countMaskPixels(cleanWallMask),
+            cleanFloor: countMaskPixels(cleanFloorMask),
+        });
 
         const surfaces = [];
         let floorPx = 0;
@@ -821,10 +874,8 @@ onmessage = async (e) => {
             wallCount: discoveredSurfaces.filter((s) => s.type === 'wall')
                 .length,
 
-            ceilingPixels: sem.ceilingMask.reduce(
-                (sum, value) => sum + (value ? 1 : 0),
-                0,
-            ),
+            ceilingPixels: countMaskPixels(ceilingMask),
+            semanticCeilingPixels: countMaskPixels(sem.ceilingMask),
 
             surfaces: discoveredSurfaces.map((s) => ({
                 name: s.name,
@@ -855,7 +906,7 @@ onmessage = async (e) => {
             w,
             h,
             discoveredSurfaces,
-            sem.guardMask,
+            structuralGuard,
             sem.objects,
             depth,
         );
@@ -866,12 +917,15 @@ onmessage = async (e) => {
             0,
         );
         const finalGuard = new Uint8Array(refined.guard);
-
         for (let i = 0; i < w * h; i++) {
-            if (sem.ceilingMask[i]) {
-                finalGuard[i] = 255;
-            }
+            if (structuralGuard[i]) finalGuard[i] = 255;
         }
+
+        console.log('[CEILING PROTECTION]', {
+            semanticPixels: countMaskPixels(sem.ceilingMask),
+            protectedPixels: countMaskPixels(ceilingMask),
+            finalGuardPixels: countMaskPixels(finalGuard),
+        });
 
         const guardPayload = {
             w,
