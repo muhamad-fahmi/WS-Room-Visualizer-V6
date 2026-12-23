@@ -6,7 +6,7 @@ import './geometry-engine.js?v=5';
 import { VisionRuntime } from './vision-runtime.js?v=5';
 
 const M = globalThis.WSMask;
-const { clamp, encode, close, dilate, components, boxOf } = M;
+const { clamp, encode, close, dilate, components } = M;
 
 let lib;
 const runtime = new VisionRuntime(),
@@ -115,6 +115,7 @@ async function segmentSemanticADE20K(img, w, h) {
     const bestScore = new Float32Array(w * h);
     const classMap = new Uint8Array(w * h); // 0=guard, 1=floor, 2=wall, 3=counter
     const detectedObjects = [];
+    const objectMask = new Uint8Array(w * h);
 
     for (const seg of results) {
         const label = (seg.label || '').toLowerCase();
@@ -135,24 +136,25 @@ async function segmentSemanticADE20K(img, w, h) {
         for (let i = 0; i < w * h; i++) {
             const prob = resized[i];
             if (prob < 110) continue;
+            if (isObject && prob >= 128) {
+                objBinary[i] = 255;
+                objectMask[i] = 255;
+                pxCount++;
+            }
             if (cls === 0) continue;
             const weighted = prob;
             if (weighted > bestScore[i]) {
                 bestScore[i] = weighted;
                 classMap[i] = cls;
             }
-            if (isObject && prob >= 128) {
-                objBinary[i] = 255;
-                pxCount++;
-            }
         }
 
-        if (isObject && pxCount > w * h * 0.002) {
-            const box = boxOf(objBinary, w, h);
-            if (box) {
+        if (isObject && pxCount > w * h * 0.00025) {
+            for (const part of components(objBinary, w, h)) {
+                if (part.area < w * h * 0.00025) continue;
                 detectedObjects.push({
                     label: seg.label,
-                    box: box.box || box,
+                    box: part.box,
                     source: 'segformer',
                     score: seg.score ?? 0.9,
                 });
@@ -174,7 +176,8 @@ async function segmentSemanticADE20K(img, w, h) {
             wallMask[i] = 255;
         } else if (c === 3) {
             counterMask[i] = 255;
-        } else if (c === 4) {
+        }
+        if (c === 3 || c === 4 || objectMask[i]) {
             guardMask[i] = 255;
         }
     }
@@ -185,6 +188,7 @@ async function segmentSemanticADE20K(img, w, h) {
         counterMask,
         guardMask,
         objects: detectedObjects,
+        objectMask,
     };
 }
 
@@ -540,6 +544,8 @@ onmessage = async (e) => {
     cloudHints = [];
 
     const stats = {
+        requestedEngine: 'hybrid',
+        actualEngine: 'segformer-ade20k + depth-anything-v2',
         engine: 'segformer-ade20k',
         detector: true,
         depth: false,
@@ -653,6 +659,7 @@ onmessage = async (e) => {
         );
         stats.refinedObjects = refined.stats.refinedObjects;
         stats.objectCandidates = sem.objects.length;
+        stats.objectMaskPixels = sem.objectMask.reduce((sum, value) => sum + (value ? 1 : 0), 0);
         const guardPayload = { w, h, data: encode(refined.guard) };
         send('done', {
             guard: guardPayload,
