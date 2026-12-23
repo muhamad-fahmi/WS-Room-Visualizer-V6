@@ -381,6 +381,45 @@ function completeFloorBelowWalls(floorMask, wallMask, guardMask, w, h) {
     return out;
 }
 
+function repairFloorPlane(floorMask, wallMask, guardMask, w, h) {
+    const top = new Int32Array(w);
+    top.fill(-1);
+    const candidates = [];
+    const minFloorY = Math.floor(h * 0.55);
+    for (let x = 0; x < w; x++)
+        for (let y = minFloorY; y < h; y++)
+            if (floorMask[y * w + x]) {
+                top[x] = y;
+                candidates.push(y);
+                break;
+            }
+    candidates.sort((a, b) => a - b);
+    const fallback = candidates.length
+        ? candidates[Math.floor(candidates.length * 0.5)]
+        : Math.floor(h * 0.82);
+    const out = new Uint8Array(w * h);
+    for (let x = 0; x < w; x++) {
+        let sum = 0,
+            count = 0;
+        for (let dx = -18; dx <= 18; dx++) {
+            const xx = x + dx;
+            if (xx >= 0 && xx < w && top[xx] >= 0) {
+                sum += top[xx];
+                count++;
+            }
+        }
+        const boundary = Math.max(
+            minFloorY,
+            Math.min(h - 1, Math.round(count ? sum / count : fallback)),
+        );
+        for (let y = boundary; y < h; y++) {
+            const i = y * w + x;
+            if (!guardMask[i]) out[i] = 255;
+        }
+    }
+    return out;
+}
+
 function estimateQuadFromMask(mask, w, h, type) {
     let minX = w,
         maxX = 0,
@@ -523,7 +562,7 @@ onmessage = async (e) => {
         stats.depth = !!depth;
         if (cancelled.has(taskId)) return;
 
-        const cleanWallMask = repairWallPlane(
+        let cleanWallMask = repairWallPlane(
             cleanPlanarMask(
                 trimCeilingFromWallMask(
                     sem.wallMask,
@@ -544,7 +583,7 @@ onmessage = async (e) => {
         );
 
         const cleanFloorMask = cleanPlanarMask(
-            completeFloorBelowWalls(
+            repairFloorPlane(
                 sem.floorMask,
                 cleanWallMask,
                 sem.guardMask,
@@ -555,6 +594,8 @@ onmessage = async (e) => {
             h,
             'floor',
         );
+        for (let i = 0; i < cleanWallMask.length; i++)
+            if (cleanFloorMask[i]) cleanWallMask[i] = 0;
 
         const surfaces = [];
         let floorPx = 0;
