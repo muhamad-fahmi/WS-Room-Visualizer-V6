@@ -580,6 +580,11 @@
         best.quad = candidate.quad;
         best.seed = candidate.seed;
         best.meters = candidate.meters;
+        // A corroborated cloud polygon describes the visible architectural
+        // plane. Keep local raster masks only for unverified planes: their
+        // coarse semantic edges otherwise truncate a valid wall at the ceiling
+        // or turn floor shadows into holes.
+        best.raster = null;
         best.source = "hybrid";
         best.confidence = "corroborated";
         accepted.push({

@@ -120,6 +120,7 @@ const localPlanes = {
         [0, 0.62],
       ],
       holes: [],
+      raster: { w: 2, h: 2, data: "/////w==" },
     },
     {
       id: "floor",
@@ -185,6 +186,7 @@ const merged = globalThis.WSDetection.mergeCloudSurfaces(
 assert.equal(merged.accepted.length, 2);
 assert.equal(merged.surfaces.length, 3);
 assert(merged.surfaces.some((s) => s.type === "countertop"));
+assert.equal(merged.surfaces.find((s) => s.id === "wall").raster, null);
 assert.equal(merged.surfaces.find((s) => s.id === "floor").poly[0][1], 0.62);
 console.log(
   "V6 cloud semantic merge: corroborated wall plus independently selectable countertop.",
