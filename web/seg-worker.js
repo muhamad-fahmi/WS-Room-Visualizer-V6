@@ -766,25 +766,7 @@ onmessage = async (e) => {
         stats.suspiciousSegmentation = suspiciousSegmentation;
 
         // Structural protection before geometry splitting.
-        // DEBUG ONLY: polygon calibrated for the current bathroom test photo.
-        const DEBUG_CEILING = true;
         const ceilingMask = new Uint8Array(sem.ceilingMask);
-
-        if (DEBUG_CEILING) {
-            const manualCeiling = rasterizePolygonMask(
-                [
-                    [0, 0],
-                    [1, 0],
-                    [0.928, 0.09],
-                    [0.122, 0.09],
-                ],
-                w,
-                h,
-            );
-            for (let i = 0; i < w * h; i++) {
-                if (manualCeiling[i]) ceilingMask[i] = 255;
-            }
-        }
 
         const structuralGuard = new Uint8Array(sem.guardMask);
         const cleanWallMask = new Uint8Array(sem.wallMask);

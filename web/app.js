@@ -999,7 +999,8 @@ function seedFromRaster(r, fallback) {
     }
 }
 function guidedObjectCanvas(r) {
-    if (!room?.custom || !r || !original) return rasterCanvas(r);
+    if (!room?.custom || !r || !original || room.serverGuard)
+        return rasterCanvas(r);
     if (r.w === canvas.width && r.h === canvas.height) return rasterCanvas(r);
     if (room.cachedGuard?.source === r) return room.cachedGuard.canvas;
     try {
@@ -1161,6 +1162,12 @@ function newCache(s) {
 
     const mat = homography(s.quad);
     if (!mat) return null;
+    const side =
+        Math.sign(
+            (mat[6] * s.quad.reduce((t, p) => t + p[0], 0)) / 4 +
+                (mat[7] * s.quad.reduce((t, p) => t + p[1], 0)) / 4 +
+                1,
+        ) || 1;
 
     for (let y = 0; y < h; y++)
         for (let x = 0; x < w; x++) {
@@ -1168,7 +1175,9 @@ function newCache(s) {
             if (!alpha[i + 3]) continue;
             let nx = (x + 0.5) / w,
                 ny = (y + 0.5) / h,
-                den = Math.max(0.2, mat[6] * nx + mat[7] * ny + 1);
+                den =
+                    side *
+                    Math.max(0.02, side * (mat[6] * nx + mat[7] * ny + 1));
             ids[k] = i;
             uv[2 * k] = (mat[0] * nx + mat[1] * ny + mat[2]) / den;
             uv[2 * k + 1] = (mat[3] * nx + mat[4] * ny + mat[5]) / den;
@@ -2242,6 +2251,7 @@ function installAnalysis(result, keep = true) {
         objectRaster: result.guard || null,
     }));
     room.serverMasks = null;
+    room.serverGuard = null;
     room.objects = result.objects || [];
     room.baseObjects = result.objects || [];
     room.baseGuard = result.guard || null;
@@ -2628,15 +2638,18 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
                     );
             return out;
         };
-    let out = WSFusion.combine(
-            read(room.baseGuard),
-            read(room.cloudGuard),
-            read(room.cloudScope),
-            read(localGuard),
-            read(localScope),
-            w,
-            h,
-        ),
+    // Mode Pro: heuristik CV dan browser tidak ikut menentukan mask objek.
+    let out = room.serverGuard
+            ? read(room.serverGuard)
+            : WSFusion.combine(
+                  read(room.baseGuard),
+                  read(room.cloudGuard),
+                  read(room.cloudScope),
+                  read(localGuard),
+                  read(localScope),
+                  w,
+                  h,
+              ),
         ceiling = read(room.ceilingGuard);
     if (ceiling)
         for (let i = 0; i < out.length; i++)
@@ -2677,25 +2690,109 @@ function applyGeometry(v, ids) {
     syncAll();
     schedule();
 }
-// Bentuk bidang dari browser, tepi dari mask server.
-function refineWithServer(plane) {
-    const server = room.serverMasks?.[plane.type],
-        r = plane.raster;
-    if (!server || !r) return r || null;
+// Piksel bidang diambil dari mask server; bidang browser hanya membagi dinding kiri-kanan.
+function refineWithServer(plane, planes) {
+    const server = room.serverMasks?.[plane.type];
+    if (!server) return plane.raster || null;
     const { w, h } = server,
-        grow = makeCanvas(w, h),
-        g = grow.getContext('2d', { willReadFrequently: true }),
-        src = rasterCanvas(r),
-        d = Math.max(2, Math.round(w / 100));
-    if (!src) return r;
-    for (const dx of [-d, 0, d])
-        for (const dy of [-d, 0, d]) g.drawImage(src, dx, dy, w, h);
-    const a = g.getImageData(0, 0, w, h).data,
-        b = atob(server.data),
+        data = atob(server.data),
+        span = (p) => {
+            const xs = p.poly.map((q) => q[0]);
+            return [Math.min(...xs), Math.max(...xs)];
+        },
+        same = planes
+            .filter((p) => p.type === plane.type)
+            .sort((a, b) => span(a)[0] + span(a)[1] - span(b)[0] - span(b)[1]),
+        k = same.indexOf(plane),
+        cut = (i) => (span(same[i])[1] + span(same[i + 1])[0]) / 2,
+        x0 = k > 0 ? Math.round(cut(k - 1) * w) : 0,
+        x1 = k < same.length - 1 ? Math.round(cut(k) * w) : w,
         out = new Uint8Array(w * h);
-    for (let i = 0; i < out.length; i++)
-        out[i] = Math.min(a[i * 4 + 3], b.charCodeAt(i));
+    for (let y = 0; y < h; y++)
+        for (let x = x0; x < x1; x++)
+            out[y * w + x] = data.charCodeAt(y * w + x);
     return { w, h, data: WSMask.encode(out) };
+}
+// Dinding dan lantai dibangun dari pojok hasil garis ceiling; null = pakai bidang browser.
+function planesFromCorners(planes) {
+    const wall = room.serverMasks?.wall,
+        found =
+            WSCorners.fitWall(wall, room.serverGuard) ||
+            WSCorners.fit(
+                room.ceilingGuard,
+                room.serverMasks?.floor,
+                room.serverGuard,
+            );
+    console.log(
+        '[WS CORNERS v4] ' +
+            (found
+                ? 'pojok di x = ' + found.edges.map(Math.round).join(', ')
+                : wall
+                  ? 'garis tidak meyakinkan, pakai cara lama'
+                  : 'mask dinding server tidak ada'),
+    );
+    if (!found || !wall || wall.w !== found.w || wall.h !== found.h)
+        return null;
+    const { w, h, edges, walls } = found,
+        data = atob(wall.data),
+        walled = walls.map((v, i) => {
+            const out = new Uint8Array(w * h);
+            for (let y = 0; y < h; y++)
+                for (
+                    let x = Math.round(edges[i]);
+                    x < Math.round(edges[i + 1]);
+                    x++
+                )
+                    out[y * w + x] = data.charCodeAt(y * w + x);
+            const poly = v.quad.map((p) => p.map((n) => clamp(n, 0, 1)));
+            return {
+                id: 'wall-face-' + (i + 1),
+                name: 'Wall ' + (i + 1) + '/' + walls.length,
+                type: 'wall',
+                poly,
+                quad: v.quad,
+                meters: v.meters,
+                seed: WSDetection.bestSeed(poly, [], 'wall'),
+                raster: { w, h, data: WSMask.encode(out) },
+                cornersApplied: true,
+            };
+        });
+    const first = walls[0].quad,
+        last = walls.at(-1).quad,
+        // Perpanjang garis lantai dinding samping sampai tepi bawah foto.
+        down = (top, low) =>
+            low[1] - top[1] > 0.01
+                ? [
+                      top[0] +
+                          ((1 - top[1]) / (low[1] - top[1])) *
+                              (low[0] - top[0]),
+                      1,
+                  ]
+                : null;
+    const floors = planes
+        .filter((p) => p.type !== 'wall')
+        .map((p) => {
+            if (p.type !== 'floor') return p;
+            let quad = p.quad;
+            if (walls.length === 3) {
+                const tl = walls[1].quad[3],
+                    tr = walls[1].quad[2],
+                    br = down(tr, last[2]),
+                    bl = down(tl, first[3]);
+                if (br && bl) quad = [tl, tr, br, bl];
+            }
+            return {
+                ...p,
+                quad,
+                meters:
+                    walls.length === 3
+                        ? [walls[1].meters[0], walls[0].meters[0]]
+                        : p.meters,
+                raster: room.serverMasks.floor,
+                cornersApplied: true,
+            };
+        });
+    return [...walled, ...floors];
 }
 function applyDiscoveredPlanes(planes, ids) {
     if (
@@ -2713,7 +2810,7 @@ function applyDiscoveredPlanes(planes, ids) {
         activeId = currentSurface()?.id;
     const counters = {};
 
-    room.surfaces = planes.map((s) => {
+    room.surfaces = (planesFromCorners(planes) || planes).map((s) => {
         counters[s.type] = (counters[s.type] || 0) + 1;
         return {
             ...s,
@@ -2723,7 +2820,7 @@ function applyDiscoveredPlanes(planes, ids) {
                 (surfaceNames[s.type] || s.type) + ' ' + counters[s.type],
             meters: s.meters || (s.type === 'floor' ? [3.5, 3.5] : [3.2, 2.6]),
             holes: s.holes || [],
-            raster: refineWithServer(s),
+            raster: s.cornersApplied ? s.raster : refineWithServer(s, planes),
             setting: s.type === 'wall' ? wallSetting : null,
             protect:
                 s.protect ||
@@ -2790,7 +2887,7 @@ function runSam(ticket) {
         true,
         cloudState === 'failed' ? 'error' : '',
     );
-    const w = (segWorker = new Worker('seg-worker.js?v=16', {
+    const w = (segWorker = new Worker('seg-worker.js?v=17', {
         type: 'module',
     }));
 
@@ -3187,6 +3284,7 @@ async function runPro(ticket) {
             WSDetection.inside,
         );
         if (v.ceilingMask) room.ceilingGuard = v.ceilingMask;
+        room.serverGuard = v.guard || null;
         if (v.guard)
             setGuard(
                 v.objects,
