@@ -6,7 +6,7 @@ import './geometry-engine.js?v=5';
 import { VisionRuntime } from './vision-runtime.js?v=5';
 
 const M = globalThis.WSMask;
-const { clamp, encode, close, dilate, boxOf } = M;
+const { clamp, encode, close, dilate, components, boxOf } = M;
 
 let lib;
 const runtime = new VisionRuntime(),
@@ -298,6 +298,37 @@ function trimCeilingFromWallMask(wallMask, ceilingGuard, depth, rgba, w, h) {
     return cleanWall;
 }
 
+function removeThinVerticalNoise(mask, w, h, minNeighbours = 3) {
+    const out = new Uint8Array(mask.length);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const i = y * w + x;
+            if (!mask[i]) continue;
+            let neighbours = 0;
+            for (let dx = -4; dx <= 4; dx++) {
+                const xx = x + dx;
+                if (xx >= 0 && xx < w && mask[y * w + xx]) neighbours++;
+            }
+            if (neighbours >= minNeighbours) out[i] = 255;
+        }
+    }
+    return out;
+}
+
+function cleanPlanarMask(mask, w, h, kind) {
+    const filtered = removeThinVerticalNoise(mask, w, h);
+    const repaired = close(filtered, w, h, Math.max(1, Math.round(Math.min(w, h) * 0.003)));
+    const parts = components(repaired, w, h);
+    if (!parts.length) return repaired;
+    const largest = Math.max(...parts.map((part) => part.area));
+    const minArea = Math.max(w * h * (kind === 'floor' ? 0.006 : 0.003), largest * 0.025);
+    const out = new Uint8Array(repaired.length);
+    for (const part of parts)
+        if (part.area >= minArea)
+            for (const i of part.indices) out[i] = 255;
+    return out;
+}
+
 /**
  * Lengkapi area lantai HANYA di zona bawah (y > 58% tinggi foto)
  */
@@ -466,21 +497,26 @@ onmessage = async (e) => {
         stats.depth = !!depth;
         if (cancelled.has(taskId)) return;
 
-        const cleanWallMask = trimCeilingFromWallMask(
+        const cleanWallMask = cleanPlanarMask(trimCeilingFromWallMask(
             sem.wallMask,
             sem.guardMask,
             depth,
             rgba,
             w,
             h,
-        );
+        ), w, h, 'wall');
 
-        const cleanFloorMask = completeFloorBelowWalls(
-            sem.floorMask,
-            cleanWallMask,
-            sem.guardMask,
+        const cleanFloorMask = cleanPlanarMask(
+            completeFloorBelowWalls(
+                sem.floorMask,
+                cleanWallMask,
+                sem.guardMask,
+                w,
+                h,
+            ),
             w,
             h,
+            'floor',
         );
 
         const surfaces = [];
