@@ -1317,7 +1317,7 @@ function render() {
                 a = cache.a[k] / 255;
             for (let ch = 0; ch < 3; ch++) {
                 let specular =
-                        cache.spec[k] * (p.finish === 'Polished' ? 0.52 : 0.18),
+                        cache.spec[k] * (p.finish === 'Polished' ? 0.85 : 0.55),
                     base = clamp(
                         (sampleTexture(t, tx, ty, ch) *
                             variation *
@@ -2211,6 +2211,9 @@ function installAnalysis(result, keep = true) {
     room.baseGuard = result.guard || null;
     room.localGuard = result.guard || null;
     room.cloudGuard = null;
+    room.samGuard = null;
+    room.samScope = null;
+    room.ceilingGuard = null;
     room.cloudScope = null;
     room.localScope = null;
     room.cloudStats = null;
@@ -2590,7 +2593,7 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
             return out;
         };
     let out = WSFusion.combine(
-            null,
+            read(room.baseGuard),
             read(room.cloudGuard),
             read(room.cloudScope),
             read(localGuard),
@@ -2730,7 +2733,7 @@ function runSam(ticket) {
         true,
         cloudState === 'failed' ? 'error' : '',
     );
-    const w = (segWorker = new Worker('seg-worker.js?v=13', {
+    const w = (segWorker = new Worker('seg-worker.js?v=16', {
         type: 'module',
     }));
 
@@ -2876,7 +2879,7 @@ function runSam(ticket) {
         0.96,
     );
 }
-async function refineSam2Guard(ticket, objects, ids) {
+async function refineSam2Guard(ticket, objects, ids, layer = 'sam') {
     try {
         analysisStatus('SAM2 · menyempurnakan kontur objek terdeteksi…', true);
         const body = {
@@ -2885,13 +2888,15 @@ async function refineSam2Guard(ticket, objects, ids) {
                 0.96,
             ),
             objects: objects.slice(0, 12),
-            surfaces: room.surfaces.map(({ type, poly, quad, meters, holes }) => ({
-                type,
-                poly,
-                quad,
-                meters,
-                holes,
-            })),
+            surfaces: room.surfaces.map(
+                ({ type, poly, quad, meters, holes }) => ({
+                    type,
+                    poly,
+                    quad,
+                    meters,
+                    holes,
+                }),
+            ),
         };
         const response = await fetch('/api/vision/analyze', {
             method: 'POST',
@@ -2900,10 +2905,35 @@ async function refineSam2Guard(ticket, objects, ids) {
             signal: AbortSignal.timeout(1200000),
         });
         const result = await response.json();
-        if (!response.ok || !result.ok) throw Error(result.error || 'SAM2 gagal');
+        if (!response.ok || !result.ok)
+            throw Error(result.error || 'SAM2 gagal');
         if (ticket !== roomTicket) return;
+        if (
+            layer === 'cloud' &&
+            (!result.guard || !(result.stats?.acceptedObjects > 0))
+        )
+            return false;
         if (result.guard)
-            setGuard(result.objects, result.guard, ids, 'sam', result.authority);
+            setGuard(
+                result.objects,
+                result.guard,
+                ids,
+                layer,
+                result.authority,
+            );
+        if (layer === 'cloud') {
+            const bytes = atob(result.guard.data);
+            let pixels = 0;
+            for (let i = 0; i < bytes.length; i++)
+                if (bytes.charCodeAt(i) > 127) pixels++;
+            room.cloudStats.cloudContours = result.stats.acceptedObjects;
+            room.cloudStats.guardPixels = pixels;
+            console.log('[CLOUD SAM MASK]', {
+                width: result.guard.w,
+                height: result.guard.h,
+                pixels,
+            });
+        }
         lastLocalStats = {
             ...lastLocalStats,
             requestedEngine: 'pro',
@@ -2918,8 +2948,9 @@ async function refineSam2Guard(ticket, objects, ids) {
             false,
             'confirmed',
         );
+        return !!result.guard;
     } catch (error) {
-        if (ticket !== roomTicket) return;
+        if (ticket !== roomTicket) return false;
         lastLocalStats = {
             ...lastLocalStats,
             sam2Error: String(error.message).slice(0, 160),
@@ -2960,84 +2991,49 @@ function applyCloudPlanes(result) {
     schedule();
     return hybrid;
 }
-function cloudGuardHints(result, ticket) {
+async function cloudGuardHints(result, ticket) {
     if (!room?.custom || editing || ticket !== roomTicket) return false;
     const planeMerge = applyCloudPlanes(result);
+
+    console.log('[CLOUD FULL RESPONSE]', JSON.stringify(result));
+
+    console.table(
+        (result.objects || []).map((o) => ({
+            label: o.label,
+            confidence: o.confidence,
+            score: o.score,
+            box: JSON.stringify(o.box),
+            accepted: o.confidence >= 0.65 && !!o.box,
+        })),
+    );
+
     const hints = (result.objects || [])
-        .filter((o) => o.confidence >= 0.65 && o.poly)
+        .filter((o) => o.confidence >= 0.65 && o.box)
         .map((o) => ({
             ...o,
             source: 'cloudflare',
             score: o.confidence,
         }));
-    if (segWorker)
-        segWorker.postMessage({
-            kind: 'cloud-hints',
-            id: ticket,
-            objects: hints,
-        });
-    // Do not wait for any model download. Feed actual Cloudflare object
-    // coordinates to edge-aware graph cuts immediately, even if vision worker
-    // already finished. Union the result with the independently computed mask.
-    const base = room.baseGuard;
-    if (!base || !hints.length) {
-        room.cloudStats = {
-            returnedObjects: hints.length,
-            returnedPolygons: hints.filter((o) => o.poly).length,
-            cloudContours: 0,
-            addedPixels: 0,
-            planesAccepted: planeMerge.accepted,
-        };
-        reportDiagnostic();
-        return false;
-    }
-    const c = makeCanvas(base.w, base.h),
-        cx = c.getContext('2d', { willReadFrequently: true });
-    cx.drawImage(roomImage, 0, 0, base.w, base.h);
-    const rgba = cx.getImageData(0, 0, base.w, base.h).data,
-        bytes = Uint8Array.from(atob(base.data), (p) => p.charCodeAt(0));
-    let r = WSRefine.refine(rgba, base.w, base.h, room.surfaces, bytes, hints);
+    // Cloud rectangles are prompts only. Never rasterize them as object masks.
     room.cloudStats = {
         returnedObjects: hints.length,
         returnedPolygons: hints.filter((o) => o.poly).length,
-        ...r.stats,
-        analysisResolution: base.w + '×' + base.h,
+        cloudContours: 0,
+        addedPixels: 0,
+        removedPixels: 0,
+        planesAccepted: planeMerge.accepted,
     };
-    // Store only the additional mask, not the CV baseline. A subsequent
-    // local refinement may otherwise accidentally restore obsolete CV errors.
-    const delta = new Uint8Array(bytes.length);
-    let changed = 0;
-    for (let i = 0; i < bytes.length; i++)
-        if (r.guard[i] && !bytes[i]) {
-            delta[i] = 255;
-            changed++;
-        }
-    room.cloudStats.addedPixels = changed;
-    if (r.stats.cloudContours && (changed || r.stats.removedPixels)) {
-        setGuard(
-            [...hints, ...(room.baseObjects || [])],
-            {
-                w: base.w,
-                h: base.h,
-                data: WSMask.encode(
-                    r.guard.map((v, i) => (r.authority[i] ? v : delta[i])),
-                ),
-            },
-            room.surfaces.map((s) => s.id),
-            'cloud',
-            { w: base.w, h: base.h, data: WSMask.encode(r.authority) },
-        );
-        $('aiMaskView').hidden = false;
-    }
-
+    console.log('[CLOUD PROMPTS]', JSON.stringify(hints));
+    if (!hints.length) return false;
+    const ok = await refineSam2Guard(ticket, hints, null, 'cloud');
+    if (ticket !== roomTicket) return false;
+    if (ok) $('aiMaskView').hidden = false;
     room.cloudStats.planesAccepted = planeMerge.accepted;
     reportDiagnostic();
     setEngineUI();
     room.category = result.category || room.category;
     $('roomMeta').textContent = room.category + ' · Foto sendiri';
-    return (
-        r.stats.cloudContours > 0 && (changed > 0 || r.stats.removedPixels > 0)
-    );
+    return ok;
 }
 async function runPro(ticket) {
     const ids = room.surfaces.map((s) => s.id);
@@ -3316,7 +3312,8 @@ async function analyzeCustom(keep = false) {
                 );
             cloudState = 'success';
             cloudVerified = true;
-            const applied = cloudGuardHints(result, ticket);
+            const applied = await cloudGuardHints(result, ticket);
+            if (ticket !== roomTicket) return;
             setEngineUI();
             analysisPending.cloud = false;
             analysisStatus(
@@ -3324,10 +3321,8 @@ async function analyzeCustom(keep = false) {
                     ? 'Cloudflare ' +
                       room.cloudStats.cloudContours +
                       ' kontur terintegrasi · ' +
-                      room.cloudStats.addedPixels +
-                      ' piksel tambahan, ' +
-                      (room.cloudStats.removedPixels || 0) +
-                      ' piksel halo dihapus.'
+                      (room.cloudStats.guardPixels || 0) +
+                      ' piksel mask SAM2.'
                     : 'Cloudflare merespons; tidak ada piksel baru yang lolos validasi mask.') +
                     (segWorker ? ' · Model lokal masih berjalan.' : ''),
                 !!segWorker,

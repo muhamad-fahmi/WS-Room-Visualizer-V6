@@ -260,45 +260,75 @@
     ];
   }
   function mergeCandidates(objects, w, h) {
-    const valid = objects.filter(
-      (o) => o.box && boxArea(o.box) > 0.0004 && boxArea(o.box) < 0.48,
-    );
-    const exact = valid.filter((o) => o.source !== "cv"),
-      cv = valid
-        .filter(
+      const valid = objects.filter(
           (o) =>
-            o.source === "cv" &&
-            !exact.some((v) => boxOverlap(v.box, o.box) > 0.4 * boxArea(o.box)),
-        )
-        .map((o) => ({ ...o, box: [...o.box] }));
-    // Complementary seed fragments across floor/wall boundaries can belong to
-    // a single fixture. Merge only when vertically adjacent and x-overlapping.
-    for (let i = 0; i < cv.length; i++)
-      for (let j = i + 1; j < cv.length; j++) {
-        let a = cv[i].box,
-          b = cv[j].box,
-          overlap = Math.min(a[2], b[2]) - Math.max(a[0], b[0]),
-          minw = Math.min(a[2] - a[0], b[2] - b[0]),
-          gap = Math.max(a[1], b[1]) - Math.min(a[3], b[3]);
-        if (
-          overlap > minw * 0.3 &&
-          gap < 0.018 &&
-          Math.min(boxArea(a), boxArea(b)) / Math.max(boxArea(a), boxArea(b)) >
-            0.18 &&
-          Math.max(a[3], b[3]) - Math.min(a[1], b[1]) < 0.39
-        ) {
-          cv[i].box = [
-            Math.min(a[0], b[0]),
-            Math.min(a[1], b[1]),
-            Math.max(a[2], b[2]),
-            Math.max(a[3], b[3]),
-          ];
-          cv.splice(j--, 1);
-        }
-      }
-    return [...exact, ...cv].slice(0, 14);
+              o.box &&
+              boxArea(o.box) > (o.source === 'cv' ? 0.0004 : 0.000035) &&
+              boxArea(o.box) < 0.48,
+      );
+      const exact = valid.filter((o) => o.source !== 'cv'),
+          cv = valid
+              .filter(
+                  (o) =>
+                      o.source === 'cv' &&
+                      !exact.some(
+                          (v) =>
+                              boxOverlap(v.box, o.box) > 0.4 * boxArea(o.box),
+                      ),
+              )
+              .map((o) => ({ ...o, box: [...o.box] }));
+      // Complementary seed fragments across floor/wall boundaries can belong to
+      // a single fixture. Merge only when vertically adjacent and x-overlapping.
+      for (let i = 0; i < cv.length; i++)
+          for (let j = i + 1; j < cv.length; j++) {
+              let a = cv[i].box,
+                  b = cv[j].box,
+                  overlap = Math.min(a[2], b[2]) - Math.max(a[0], b[0]),
+                  minw = Math.min(a[2] - a[0], b[2] - b[0]),
+                  gap = Math.max(a[1], b[1]) - Math.min(a[3], b[3]);
+              if (
+                  overlap > minw * 0.3 &&
+                  gap < 0.018 &&
+                  Math.min(boxArea(a), boxArea(b)) /
+                      Math.max(boxArea(a), boxArea(b)) >
+                      0.18 &&
+                  Math.max(a[3], b[3]) - Math.min(a[1], b[1]) < 0.39
+              ) {
+                  cv[i].box = [
+                      Math.min(a[0], b[0]),
+                      Math.min(a[1], b[1]),
+                      Math.max(a[2], b[2]),
+                      Math.max(a[3], b[3]),
+                  ];
+                  cv.splice(j--, 1);
+              }
+          }
+      return [...exact, ...cv].slice(0, 24);
+  }
+  const isMirror = (o) =>
+      /\b(mirror|cermin|looking glass)\b/i.test(
+          String(o.label || o.name || ''),
+      );
+  function mirrorContour(o, w, h) {
+      if (!isMirror(o) || o.source === 'cv' || !o.poly || o.poly.length < 3)
+          return null;
+      if (
+          !o.poly.every(
+              (p) =>
+                  Array.isArray(p) &&
+                  p.length === 2 &&
+                  p.every((v) => Number.isFinite(v) && v >= 0 && v <= 1),
+          )
+      )
+          return null;
+      const m = maskPoly(w, h, o.poly);
+      const n = m.reduce((a, v) => a + (v > 127), 0);
+      const ratio = n / Math.max(1, boxArea(o.box) * w * h);
+      return ratio >= 0.2 && ratio <= 1.15 ? m : null;
   }
   function refineObject(feat, w, h, o, base, depthInfo, surfaces) {
+    const mirror = mirrorContour(o, w, h);
+    if (mirror) return mirror;
     let b = o.box.slice(),
       poly = o.poly?.length >= 3 ? o.poly : null,
       hasPoly = !!poly,
@@ -323,7 +353,7 @@
       bw = x1 - x0,
       bh = y1 - y0,
       N = bw * bh;
-    if (bw < 4 || bh < 4 || N > 120000) return null;
+    if (bw < 3 || bh < 3 || N > 120000) return null;
     const shape = maskPoly(w, h, poly || rect(b)),
       radius = Math.max(
         1,
@@ -437,33 +467,40 @@
     }
     let out = new Uint8Array(w * h);
     for (let j = 0; j < N; j++) if (result[j] >= 0) out[idx[j]] = 255;
-    out = close(out, w, h, 1);
+    if (!hasPoly) out = close(out, w, h, 1);
     let found = 0,
       kept = 0,
       filtered = new Uint8Array(w * h);
     for (let c of components(out, w, h)) {
-      let support = c.indices.reduce((a, i) => a + (base[i] ? 1 : 0), 0);
-      let contained = c.indices.reduce((a, i) => a + (core[i] ? 1 : 0), 0);
-      if (
-        c.area < Math.max(5, w * h * 0.00015) ||
-        (!hasPoly &&
-          support < Math.max(2, c.area * 0.025) &&
-          !(
-            o.source !== "cv" &&
-            contained > c.area * 0.35 &&
-            c.area > area * w * h * 0.12
-          ))
-      )
-        continue;
-      // Object interiors (toilet bowl, basin and enclosed holes) belong to the
-      // fixture, not the surface; enclosed gaps can be edited manually.
-      fillInterior(out, w, h, c);
-      for (let i of c.indices) filtered[i] = 255;
-      found += c.area;
-      kept += support;
+        let support = c.indices.reduce((a, i) => a + (base[i] ? 1 : 0), 0);
+        let contained = c.indices.reduce((a, i) => a + (core[i] ? 1 : 0), 0);
+        if (
+            c.area <
+                (hasPoly
+                    ? 3
+                    : o.source !== 'cv'
+                      ? 5
+                      : Math.max(5, w * h * 0.00015)) ||
+            (!hasPoly &&
+                support < Math.max(2, c.area * 0.025) &&
+                !(
+                    o.source !== 'cv' &&
+                    contained > c.area * 0.35 &&
+                    c.area > area * w * h * 0.12
+                ))
+        )
+            continue;
+        // Object interiors (toilet bowl, basin and enclosed holes) belong to the
+        // fixture, not the surface; enclosed gaps can be edited manually.
+        // Preserve holes in explicit object contours.
+        for (let i of c.indices) filtered[i] = 255;
+        found += c.area;
+        kept += support;
     }
     // Preserve filled interior for the accepted connected silhouette only.
-    for (let c of components(filtered, w, h)) fillInterior(filtered, w, h, c);
+    if (!hasPoly && /^(toilet|basin|sink)$/i.test(o.label || ''))
+        for (let c of components(filtered, w, h))
+            fillInterior(filtered, w, h, c);
     let coverage = found / (boxArea(b) * w * h);
     if (
       coverage < 0.06 ||
@@ -508,14 +545,15 @@
       )
         continue;
       if (
-        objects.some(
-          (o) =>
-            o.source !== "cv" &&
-            !/^(reflection|glare|highlight)$/i.test(o.label) &&
-            boxOverlap(o.box, c.box) > 0.55 * boxArea(c.box),
-        )
+          objects.some(
+              (o) =>
+                  o.source !== 'cv' &&
+                  !/^(reflection|glare|highlight)$/i.test(o.label) &&
+                  boxOverlap(o.box, c.box) >
+                      (isMirror(o) ? 0.05 : 0.55) * boxArea(c.box),
+          )
       )
-        continue;
+          continue;
       for (let i of c.indices) out[i] = 0;
     }
     return out;
@@ -535,25 +573,37 @@
         count++;
         if (o.source === "cloudflare") cloud++;
         for (let i = 0; i < m.length; i++) if (m[i] && !out[i]) added++;
-        union(out, m);
-        if (o.source === "cloudflare" && o.poly)
-          instances.push({ mask: m, box: o.box });
+        if (o.source === 'cloudflare' && o.poly)
+            instances.push({
+                mask: m,
+                box: o.box,
+                poly: o.poly,
+                label: o.label,
+                confidence: o.confidence ?? o.score,
+                source: o.source,
+            });
+        else union(out, m);
       }
     }
     const f =
       g.WSFusion && instances.length
         ? g.WSFusion.apply(out, instances, w, h)
         : null;
+    if (!f) for (const instance of instances) union(out, instance.mask);
+    const finalGuard = f ? f.guard : out;
+    added = 0;
+    for (let i = 0; i < finalGuard.length; i++)
+        if (finalGuard[i] > 127 && base[i] <= 127) added++;
     return {
-      guard: f ? f.guard : out,
-      authority: f?.authority || new Uint8Array(w * h),
-      stats: {
-        refinedObjects: count,
-        cloudContours: cloud,
-        addedPixels: added,
-        removedPixels: f?.stats.removedPixels || 0,
-        depthPlanes: depthInfo?.accepted || 0,
-      },
+        guard: finalGuard,
+        authority: f?.authority || new Uint8Array(w * h),
+        stats: {
+            refinedObjects: count,
+            cloudContours: cloud,
+            addedPixels: added,
+            removedPixels: f?.stats.removedPixels || 0,
+            depthPlanes: depthInfo?.accepted || 0,
+        },
     };
   }
   // Joint bilateral upsampling of the low-resolution contour. Only evaluate the
@@ -616,7 +666,9 @@
             ? num / den
             : (m[0] * (1 - fx + ix) + m[1] * (fx - ix)) * (1 - fy + iy) +
               (m[2] * (1 - fx + ix) + m[3] * (fx - ix)) * (fy - iy);
-        out[i] = Math.round(clamp((q - 45) / 165) * 255);
+        const alpha = clamp(q / 255);
+
+        out[i] = Math.round(alpha * alpha * (3 - 2 * alpha) * 255);
       }
     return out;
   }
@@ -628,3 +680,9 @@
     removeGlare,
   };
 })(globalThis);
+
+
+
+
+
+

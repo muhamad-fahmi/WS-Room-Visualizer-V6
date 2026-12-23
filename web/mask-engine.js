@@ -32,41 +32,41 @@
     return m;
   }
   function dilate(m, w, h, r = 1) {
-    let out = m.slice();
+    let out = Uint8Array.from(m, (v) => (v > 127 ? 255 : 0));
     for (let y = 0; y < h; y++)
-      for (let x = 0; x < w; x++)
-        if (m[y * w + x])
-          for (let dy = -r; dy <= r; dy++)
-            for (let dx = -r; dx <= r; dx++)
-              if (
-                dx * dx + dy * dy <= r * r &&
-                x + dx >= 0 &&
-                x + dx < w &&
-                y + dy >= 0 &&
-                y + dy < h
-              )
-                out[(y + dy) * w + x + dx] = 255;
+        for (let x = 0; x < w; x++)
+            if (m[y * w + x] > 127)
+                for (let dy = -r; dy <= r; dy++)
+                    for (let dx = -r; dx <= r; dx++)
+                        if (
+                            dx * dx + dy * dy <= r * r &&
+                            x + dx >= 0 &&
+                            x + dx < w &&
+                            y + dy >= 0 &&
+                            y + dy < h
+                        )
+                            out[(y + dy) * w + x + dx] = 255;
     return out;
   }
   function erode(m, w, h, r = 1) {
-    let out = m.slice();
+    let out = Uint8Array.from(m, (v) => (v > 127 ? 255 : 0));
     for (let y = 0; y < h; y++)
-      for (let x = 0; x < w; x++)
-        if (m[y * w + x]) {
-          outer: for (let dy = -r; dy <= r; dy++)
-            for (let dx = -r; dx <= r; dx++)
-              if (
-                dx * dx + dy * dy <= r * r &&
-                x + dx >= 0 &&
-                x + dx < w &&
-                y + dy >= 0 &&
-                y + dy < h &&
-                !m[(y + dy) * w + x + dx]
-              ) {
-                out[y * w + x] = 0;
-                break outer;
-              }
-        }
+        for (let x = 0; x < w; x++)
+            if (m[y * w + x] > 127) {
+                outer: for (let dy = -r; dy <= r; dy++)
+                    for (let dx = -r; dx <= r; dx++)
+                        if (
+                            dx * dx + dy * dy <= r * r &&
+                            x + dx >= 0 &&
+                            x + dx < w &&
+                            y + dy >= 0 &&
+                            y + dy < h &&
+                            m[(y + dy) * w + x + dx] <= 127
+                        ) {
+                            out[y * w + x] = 0;
+                            break outer;
+                        }
+            }
     return out;
   }
   const close = (m, w, h, r = 2) => erode(dilate(m, w, h, r), w, h, r);
@@ -74,7 +74,7 @@
     const seen = new Uint8Array(m.length),
       out = [];
     for (let i = 0; i < m.length; i++) {
-      if (!m[i] || seen[i]) continue;
+      if (m[i] <= 127 || seen[i]) continue;
       let q = [i],
         x0 = w,
         y0 = h,
@@ -90,15 +90,15 @@
         y0 = Math.min(y0, y);
         y1 = Math.max(y1, y);
         for (let j of [
-          x > 0 ? z - 1 : -1,
-          x < w - 1 ? z + 1 : -1,
-          y > 0 ? z - w : -1,
-          y < h - 1 ? z + w : -1,
+            x > 0 ? z - 1 : -1,
+            x < w - 1 ? z + 1 : -1,
+            y > 0 ? z - w : -1,
+            y < h - 1 ? z + w : -1,
         ])
-          if (j >= 0 && m[j] && !seen[j]) {
-            seen[j] = 1;
-            q.push(j);
-          }
+            if (j >= 0 && m[j] > 127 && !seen[j]) {
+                seen[j] = 1;
+                q.push(j);
+            }
       }
       out.push({
         indices: q,
@@ -211,7 +211,12 @@
         )
           cand[i] = 255;
       }
-      cand = close(cand, w, h, Math.max(1, Math.round(Math.min(w, h) * 0.008)));
+      cand = close(
+          cand,
+          w,
+          h,
+          Math.max(1, Math.min(2, Math.round(Math.min(w, h) * 0.003))),
+      );
       for (let c of components(cand, w, h)) {
         const bw = (c.x1 - c.x0 + 1) / w,
           bh = (c.y1 - c.y0 + 1) / h,
@@ -264,31 +269,42 @@
       }
     }
     return {
-      guard: close(guard, w, h, 2),
-      proposals: proposals
-        .sort((a, b) => boxArea(b.box) - boxArea(a.box))
-        .slice(0, 8),
+        guard: close(guard, w, h, 1),
+        proposals: proposals
+            .sort((a, b) => boxArea(b.box) - boxArea(a.box))
+            .slice(0, 8),
     };
   }
   function rawMask(raw, w, h) {
     if (!raw?.data || !raw.width || !raw.height) return null;
-    const out = new Uint8Array(w * h),
-      channels =
-        raw.channels ||
-        Math.max(1, Math.floor(raw.data.length / (raw.width * raw.height)));
+    const sw = raw.width,
+        sh = raw.height;
+    const channels =
+        raw.channels || Math.max(1, Math.floor(raw.data.length / (sw * sh)));
+    if (raw.data.length < sw * sh * channels) return null;
+    const out = new Uint8Array(w * h);
     let max = 0;
-    for (let n of raw.data) {
-      if (n > max) max = n;
-      if (max > 1) break;
+    for (let i = 0; i < raw.data.length; i += channels) {
+        max = Math.max(max, raw.data[i]);
+        if (max > 1) break;
     }
-    const threshold = max <= 1 ? 0.5 : 127;
-    for (let y = 0; y < h; y++)
-      for (let x = 0; x < w; x++) {
-        let a = Math.min(raw.width - 1, ((x * raw.width) / w) | 0),
-          b = Math.min(raw.height - 1, ((y * raw.height) / h) | 0);
-        if (raw.data[(b * raw.width + a) * channels] > threshold)
-          out[y * w + x] = 255;
-      }
+    const scale = max <= 1 ? 255 : 1;
+    const sample = (x, y) => raw.data[(y * sw + x) * channels] * scale;
+    for (let y = 0; y < h; y++) {
+        const sy = clamp(((y + 0.5) * sh) / h - 0.5, 0, sh - 1);
+        const y0 = Math.floor(sy),
+            y1 = Math.min(sh - 1, y0 + 1),
+            ty = sy - y0;
+        for (let x = 0; x < w; x++) {
+            const sx = clamp(((x + 0.5) * sw) / w - 0.5, 0, sw - 1);
+            const x0 = Math.floor(sx),
+                x1 = Math.min(sw - 1, x0 + 1),
+                tx = sx - x0;
+            const a = sample(x0, y0) * (1 - tx) + sample(x1, y0) * tx;
+            const b = sample(x0, y1) * (1 - tx) + sample(x1, y1) * tx;
+            out[y * w + x] = a * (1 - ty) + b * ty >= 127.5 ? 255 : 0;
+        }
+    }
     return out;
   }
   function boxOf(m, w, h) {
@@ -404,56 +420,95 @@
     };
   }
   function depthExpand(depth, w, h, guard, boxes, rgba) {
-    if (!depth || depth.length !== w * h) return guard;
-    let out = guard.slice(),
-      n = w * h;
-    // Relative depth is supporting evidence only. Never mask a whole plane just
-    // because the monocular depth is wrong. Grow existing foreground near its
-    // detected boundary when depth and local color agree.
-    for (let pass = 0; pass < 4; pass++) {
-      let old = out.slice();
-      for (let y = 1; y < h - 1; y++)
-        for (let x = 1; x < w - 1; x++) {
-          let i = y * w + x;
-          if (
-            old[i] ||
-            !boxes.some(
-              (o) =>
-                x / w >= o.box[0] - 0.015 &&
-                x / w <= o.box[2] + 0.015 &&
-                y / h >= o.box[1] - 0.015 &&
-                y / h <= o.box[3] + 0.015,
-            )
-          )
-            continue;
-          for (let j of [i - 1, i + 1, i - w, i + w])
-            if (old[j]) {
-              let k = i * 4,
-                z = j * 4,
-                dc = Math.hypot(
-                  rgba[k] - rgba[z],
-                  rgba[k + 1] - rgba[z + 1],
-                  rgba[k + 2] - rgba[z + 2],
-                );
-              if (Math.abs(depth[i] - depth[j]) <= 5 && dc < 24) {
-                out[i] = 255;
-                break;
-              }
+    const n = w * h;
+    if (
+        !depth ||
+        depth.length !== n ||
+        !guard ||
+        guard.length !== n ||
+        !rgba ||
+        rgba.length < n * 4 ||
+        !boxes?.length
+    )
+        return guard;
+    const out = guard.slice(),
+        samples = [];
+    for (let i = 0; i < n; i += 32)
+        if (Number.isFinite(depth[i])) samples.push(depth[i]);
+    if (samples.length < 10) return out;
+    samples.sort((a, b) => a - b);
+    const range =
+        samples[Math.floor(samples.length * 0.95)] -
+        samples[Math.floor(samples.length * 0.05)];
+    if (!Number.isFinite(range) || range <= 0) return out;
+    const depthThreshold = range * 0.012,
+        colorThreshold = 16;
+    const validBoxes = boxes.filter(
+        (o) => o?.box?.length === 4 && o.box.every(Number.isFinite),
+    );
+    if (!validBoxes.length) return out;
+    let addedPixels = 0;
+    for (let pass = 0; pass < 2; pass++) {
+        const old = out.slice();
+        for (let y = 1; y < h - 1; y++)
+            for (let x = 1; x < w - 1; x++) {
+                const i = y * w + x;
+                if (old[i] > 127 || !Number.isFinite(depth[i])) continue;
+                const nx = (x + 0.5) / w,
+                    ny = (y + 0.5) / h;
+                if (
+                    !validBoxes.some(
+                        (o) =>
+                            nx >= o.box[0] - 2 / w &&
+                            nx <= o.box[2] + 2 / w &&
+                            ny >= o.box[1] - 2 / h &&
+                            ny <= o.box[3] + 2 / h,
+                    )
+                )
+                    continue;
+                let support = 0;
+                for (const j of [i - 1, i + 1, i - w, i + w]) {
+                    if (old[j] <= 127 || !Number.isFinite(depth[j])) continue;
+                    const k = i * 4,
+                        z = j * 4;
+                    const dc = Math.hypot(
+                        rgba[k] - rgba[z],
+                        rgba[k + 1] - rgba[z + 1],
+                        rgba[k + 2] - rgba[z + 2],
+                    );
+                    if (
+                        Math.abs(depth[i] - depth[j]) <= depthThreshold &&
+                        dc <= colorThreshold
+                    )
+                        support++;
+                }
+                if (support >= 2) {
+                    out[i] = 255;
+                    addedPixels++;
+                }
             }
-        }
     }
+    console.log(
+        '[MASK DEPTH EXPAND] ' +
+            JSON.stringify({
+                depthRange: range,
+                depthThreshold,
+                colorThreshold,
+                addedPixels,
+            }),
+    );
     return out;
   }
   function maskedLighting(original, alpha, w, h) {
     // Mask-weighted, robust illumination field: objects and their colors do not
     // pollute a tile plane. A separate soft specular term preserves bright glare.
-    let step = Math.max(14, Math.round(Math.min(w, h) / 25)),
-      gw = Math.ceil(w / step),
-      gh = Math.ceil(h / step),
-      sum = new Float32Array(gw * gh),
-      mass = new Float32Array(gw * gh),
-      hist = new Uint32Array(256),
-      total = 0;
+    let step = Math.max(14, Math.round(Math.min(w, h) / 75)),
+        gw = Math.ceil(w / step),
+        gh = Math.ceil(h / step),
+        sum = new Float32Array(gw * gh),
+        mass = new Float32Array(gw * gh),
+        hist = new Uint32Array(256),
+        total = 0;
     const luminance = (i) =>
       0.2126 * original[i] +
       0.7152 * original[i + 1] +
@@ -483,7 +538,7 @@
           a = alpha[i + 3] / 255;
         if (a < 0.1) continue;
         let j = ((y / step) | 0) * gw + ((x / step) | 0);
-        sum[j] += clamp(luminance(i), lo, hi) * a;
+        sum[j] += clamp(luminance(i), lo, 255) * a;
         mass[j] += a;
       }
     let field = new Float32Array(gw * gh);
@@ -517,11 +572,22 @@
           (field[iy * gw + ix] * (1 - tx) + field[iy * gw + jx] * tx) *
             (1 - ty) +
           (field[jy * gw + ix] * (1 - tx) + field[jy * gw + jx] * tx) * ty;
-        return clamp(1 + 0.42 * (lum / base - 1), 0.72, 1.16);
+        const ratio = lum / Math.max(24, base);
+
+        return clamp(Math.pow(ratio, 0.85), 0.38, 1.85);
       },
       spec(i) {
-        let l = luminance(i);
-        return clamp((l - Math.max(224, hi + 16)) / 32, 0, 0.8);
+          const l = luminance(i);
+
+          const threshold = clamp(Math.max(base + 20, hi - 12), 150, 235);
+
+          const highlight = clamp(
+              (l - threshold) / Math.max(20, 255 - threshold),
+              0,
+              1,
+          );
+
+          return Math.pow(highlight, 1.4);
       },
     };
   }
@@ -546,3 +612,6 @@
     maskedLighting,
   };
 })(globalThis);
+
+
+

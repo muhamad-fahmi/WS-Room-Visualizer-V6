@@ -414,49 +414,66 @@
       surfaces = [],
       objects = [];
     for (let o of (Array.isArray(response.objects)
-      ? response.objects
-      : []
+        ? response.objects
+        : []
     ).slice(0, 24)) {
-      if (!o || typeof o.label !== "string") continue;
-      let box =
-        Array.isArray(o.box) &&
-        o.box.length === 4 &&
-        o.box.every(Number.isFinite)
-          ? o.box.map((v) => clamp(v, 0, 1))
-          : null;
-      const poly = cleanPolygon(o.poly);
-      if (!box && poly) {
-        let xs = poly.map((p) => p[0]),
-          ys = poly.map((p) => p[1]);
-        box = [
-          Math.min(...xs),
-          Math.min(...ys),
-          Math.max(...xs),
-          Math.max(...ys),
-        ];
-      }
-      if (
-        !box ||
-        box[2] - box[0] < 0.007 ||
-        box[3] - box[1] < 0.007 ||
-        (box[2] - box[0]) * (box[3] - box[1]) > 0.65
-      )
-        continue;
-      // A coarse outline must lie close to its own box; otherwise downgrade it
-      // to a bounding-box prompt rather than masking an arbitrary part of the room.
-      let validPoly =
-        poly &&
-        poly.every(
-          ([x, y]) =>
-            x >= box[0] - 0.04 &&
-            x <= box[2] + 0.04 &&
-            y >= box[1] - 0.04 &&
-            y <= box[3] + 0.04,
-        ) &&
-        area(poly) / (box[2] - box[0]) / (box[3] - box[1]) > 0.2
-          ? poly
-          : null;
-      objects.push({ label: o.label.slice(0, 35), box, poly: validPoly, confidence: clamp(Number(o.confidence) || 0.5, 0, 1) });
+        if (!o || typeof o.label !== 'string') continue;
+        let box =
+            Array.isArray(o.box) &&
+            o.box.length === 4 &&
+            o.box.every(Number.isFinite)
+                ? o.box.map((v) => clamp(v, 0, 1))
+                : null;
+        const poly = cleanPolygon(o.poly);
+        if (!box && poly) {
+            let xs = poly.map((p) => p[0]),
+                ys = poly.map((p) => p[1]);
+            box = [
+                Math.min(...xs),
+                Math.min(...ys),
+                Math.max(...xs),
+                Math.max(...ys),
+            ];
+        }
+        if (
+            !box ||
+            box[2] - box[0] < 0.007 ||
+            box[3] - box[1] < 0.007 ||
+            (box[2] - box[0]) * (box[3] - box[1]) > 0.65
+        )
+            continue;
+        // A coarse outline must lie close to its own box; otherwise downgrade it
+        // to a bounding-box prompt rather than masking an arbitrary part of the room.
+        let validPoly =
+            poly &&
+            poly.every(
+                ([x, y]) =>
+                    x >= box[0] - 0.04 &&
+                    x <= box[2] + 0.04 &&
+                    y >= box[1] - 0.04 &&
+                    y <= box[3] + 0.04,
+            ) &&
+            area(poly) / (box[2] - box[0]) / (box[3] - box[1]) > 0.2
+                ? poly
+                : null;
+        // A rectangle is a detection prompt, not a verified silhouette.
+        const rectangular =
+            validPoly &&
+            validPoly.length === 4 &&
+            validPoly.every(
+                ([x, y]) =>
+                    Math.min(Math.abs(x - box[0]), Math.abs(x - box[2])) <
+                        0.002 &&
+                    Math.min(Math.abs(y - box[1]), Math.abs(y - box[3])) <
+                        0.002,
+            );
+        objects.push({
+            label: o.label.slice(0, 35),
+            box,
+            poly: rectangular ? null : validPoly,
+            maskKind: rectangular || !validPoly ? 'box' : 'coarse-polygon',
+            confidence: clamp(Number(o.confidence) || 0.5, 0, 1),
+        });
     }
     for (let s of response.surfaces.slice(0, 12)) {
       if (
@@ -576,23 +593,16 @@
       // Replacing a CV plane needs strong agreement. This retains its perspective
       // but lets the cloud improve a genuinely matching boundary.
       if (best && bestScore >= 0.7) {
-        best.poly = candidate.poly;
-        best.quad = candidate.quad;
-        best.seed = candidate.seed;
-        best.meters = candidate.meters;
-        // A corroborated cloud polygon describes the visible architectural
-        // plane. Keep local raster masks only for unverified planes: their
-        // coarse semantic edges otherwise truncate a valid wall at the ceiling
-        // or turn floor shadows into holes.
-        best.raster = null;
-        best.source = "hybrid";
-        best.confidence = "corroborated";
-        accepted.push({
-          type: candidate.type,
-          mode: "refined",
-          score: bestScore,
-        });
-        continue;
+          // Preserve calibrated geometry and raster ownership.
+          // Cloud agreement is metadata, not permission to replace a mask.
+          best.source = 'hybrid';
+          best.confidence = 'corroborated';
+          accepted.push({
+              type: candidate.type,
+              mode: 'corroborated',
+              score: bestScore,
+          });
+          continue;
       }
       // A new wall/floor without local support is too risky. Semantic furnishing
       // planes are allowed only when they are compact and do not swallow most of
@@ -614,24 +624,25 @@
           overlapScore(existing.poly, candidate.poly),
         );
       if (
-        semantic &&
-        !same.length &&
-        a >= 0.006 &&
-        a <= 0.38 &&
-        intrusion >= 0.04 &&
-        intrusion <= 0.72
+          semantic &&
+          !local.surfaces.some((s) => s.raster) &&
+          !same.length &&
+          a >= 0.006 &&
+          a <= 0.38 &&
+          intrusion >= 0.04 &&
+          intrusion <= 0.72
       ) {
-        surfaces.push({
-          ...candidate,
-          source: "cloudflare-semantic",
-          confidence: "cloud-assisted",
-        });
-        accepted.push({
-          type: candidate.type,
-          mode: "added",
-          score: intrusion,
-        });
-        continue;
+          surfaces.push({
+              ...candidate,
+              source: 'cloudflare-semantic',
+              confidence: 'cloud-assisted',
+          });
+          accepted.push({
+              type: candidate.type,
+              mode: 'added',
+              score: intrusion,
+          });
+          continue;
       }
       rejected.push(candidate);
     }
@@ -648,3 +659,6 @@
     encode,
   };
 })();
+
+
+

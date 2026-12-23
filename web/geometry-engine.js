@@ -415,8 +415,8 @@
         const { w, h, data } = raster;
         const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
         const out = new Uint8Array(w * h);
-        const xStart = Math.max(0, Math.floor(x0Norm * w));
-        const xEnd = Math.min(w, Math.ceil(x1Norm * w));
+        const xStart = Math.max(0, Math.round(x0Norm * w));
+        const xEnd = Math.min(w, Math.round(x1Norm * w));
         let count = 0;
 
         for (let y = 0; y < h; y++) {
@@ -599,7 +599,7 @@
             }
 
             for (const s of segments) {
-                const x = Math.round(((s[0] + s[2]) * 0.5) * w);
+                const x = Math.round((s[0] + s[2]) * 0.5 * w);
                 if (
                     x <= win ||
                     x >= w - win ||
@@ -653,7 +653,11 @@
                         span++;
                         if (y >= y0 - 0.015 && y <= y1 + 0.015) covered++;
                     }
-                    if (span && covered / span > 0.62 && (!corner || dy > corner.dy))
+                    if (
+                        span &&
+                        covered / span > 0.62 &&
+                        (!corner || dy > corner.dy)
+                    )
                         corner = { x, dy };
                 }
                 if (corner) cuts.push(Math.round(corner.x * w));
@@ -715,7 +719,52 @@
             splitWalls: split,
         };
     }
+    // Resolve only existing overlaps. Never invent new surface pixels.
+    function resolveOwnership(surfaces, w, h, guard = null) {
+        const masks = surfaces.map((s) => {
+            if (!s.raster?.data || s.raster.w !== w || s.raster.h !== h)
+                return null;
+            const m = Uint8Array.from(atob(s.raster.data), (c) =>
+                c.charCodeAt(0),
+            );
+            return m.length === w * h ? m : null;
+        });
+        if (masks.some((m) => !m))
+            return { surfaces, applied: false, reason: 'raster-size-mismatch' };
+        let overlaps = 0,
+            protectedPixels = 0;
+        for (let i = 0; i < w * h; i++) {
+            const hits = [];
+            for (let k = 0; k < masks.length; k++)
+                if (masks[k][i]) hits.push(k);
+            if (!hits.length) continue;
+            if (guard?.length === w * h && guard[i] === 255) {
+                for (const k of hits) masks[k][i] = 0;
+                protectedPixels++;
+                continue;
+            }
+            if (hits.length < 2) continue;
+            overlaps++;
+            const point = [((i % w) + 0.5) / w, (Math.floor(i / w) + 0.5) / h];
+            const score = (k) =>
+                (surfaces[k].poly?.length >= 3 &&
+                contains(point, surfaces[k].poly)
+                    ? 256
+                    : 0) + masks[k][i];
+            let winner = hits[0];
+            for (const k of hits) if (score(k) > score(winner)) winner = k;
+            for (const k of hits) if (k !== winner) masks[k][i] = 0;
+        }
+        const result = surfaces.map((s, k) => {
+            let raw = '';
+            for (let i = 0; i < masks[k].length; i += 8192)
+                raw += String.fromCharCode(...masks[k].subarray(i, i + 8192));
+            return { ...s, raster: { ...s.raster, data: btoa(raw) } };
+        });
+        return { surfaces: result, applied: true, overlaps, protectedPixels };
+    }
     g.WSGeometry = {
+        resolveOwnership,
         calibrate,
         hough,
         fitAxisVP,
@@ -724,3 +773,6 @@
         splitWalls,
     };
 })(globalThis);
+
+
+
