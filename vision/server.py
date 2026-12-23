@@ -21,8 +21,6 @@ detector_model = None
 device = None
 analysis_lock = threading.Lock()
 checkpoint_name = None
-REVISION = "local-mask-review-2"
-MAX_PROMPTS = 24
 
 
 class Analyze(BaseModel):
@@ -92,7 +90,7 @@ def box_iou(a: list[float], b: list[float]):
 
 def detected_object_prompts(image: np.ndarray):
     processor, model = load_detector()
-    queries = ["mirror", "bathroom sink", "countertop", "faucet", "door", "door frame", "window", "cabinet", "bathroom vanity", "vanity cabinet", "sink cabinet", "toilet", "furniture"]
+    queries = ["mirror", "bathroom sink", "countertop", "faucet", "door", "door frame", "window", "cabinet", "toilet", "furniture"]
     pil = Image.fromarray(image)
     inputs = processor(images=pil, text=". ".join(queries) + ".", return_tensors="pt")
     inputs = {key: value.to(device) if hasattr(value, "to") else value for key, value in inputs.items()}
@@ -123,49 +121,78 @@ def detected_object_prompts(image: np.ndarray):
         if labels is None:
             labels = result.get("labels")
         label = labels[index] if labels is not None and isinstance(labels[index], str) else "object"
-        prompts.append({"label": str(label)[:35], "box": normalized, "score": float(result["scores"][index]), "source": "grounding-dino"})
+        prompts.append({"label": str(label)[:35], "box": normalized, "score": float(result["scores"][index])})
     return prompts
 
 
+def assign_regions(width: int, height: int, surfaces: list[dict]):
+    """Give every pixel to one surface per type, so a rough initial polygon never cuts a mask."""
+    regions = [np.zeros((height, width), dtype=bool) for _ in surfaces]
+    for kind in {str(s.get("type", "")) for s in surfaces}:
+        members = [i for i, s in enumerate(surfaces) if str(s.get("type", "")) == kind]
+        owner = np.full((height, width), -1, dtype=np.int16)
+        centers = []
+        for i in members:
+            poly = surfaces[i].get("poly") or surfaces[i].get("quad") or []
+            if len(poly) < 3:
+                centers.append(0.5 * width)
+                continue
+            region = Image.new("1", (width, height))
+            points = [(float(p[0]) * width, float(p[1]) * height) for p in poly]
+            ImageDraw.Draw(region).polygon(points, fill=1)
+            owner[(owner < 0) & np.asarray(region, dtype=bool)] = i
+            centers.append(float(np.mean([p[0] for p in points])))
+        # Pixels outside all polygons go to the horizontally nearest surface.
+        nearest = np.abs(np.arange(width)[:, None] - np.array(centers)[None, :]).argmin(1)
+        fallback = np.broadcast_to(np.array(members)[nearest], owner.shape)
+        owner = np.where(owner < 0, fallback, owner)
+        for i in members:
+            regions[i] = owner == i
+    return regions
+
+
 def semantic_masks(image: np.ndarray, surfaces: list[dict]):
-    """Semantic evidence for architectural classes; keeps independent planes."""
+    """Soft architectural masks from a Mask2Former ADE20K model."""
     global semantic_processor, semantic_model
     if semantic_model is None:
-        from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
-        name = "nvidia/segformer-b0-finetuned-ade-512-512"
+        from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation
+        name = os.getenv("WS_SEMANTIC_MODEL", "facebook/mask2former-swin-small-ade-semantic")
         semantic_processor = AutoImageProcessor.from_pretrained(name)
-        semantic_model = SegformerForSemanticSegmentation.from_pretrained(name).to(device).eval()
+        semantic_model = Mask2FormerForUniversalSegmentation.from_pretrained(name).to(device).eval()
     inputs = semantic_processor(images=Image.fromarray(image), return_tensors="pt")
     inputs = {key: value.to(device) for key, value in inputs.items()}
     with torch.inference_mode():
-        logits = semantic_model(**inputs).logits
-    labels = F.interpolate(logits, size=image.shape[:2], mode="bilinear", align_corners=False).argmax(1)[0].cpu().numpy()
+        out = semantic_model(**inputs)
+    classes = out.class_queries_logits.softmax(-1)[..., :-1]
+    scores = torch.einsum("bqc,bqhw->bchw", classes, out.masks_queries_logits.sigmoid())
+    scores = F.interpolate(scores, size=image.shape[:2], mode="bilinear", align_corners=False)[0]
+    total = scores.sum(0).clamp_min(1e-6)
     names = {int(key): str(value).lower() for key, value in semantic_model.config.id2label.items()}
-    ids = {kind: [key for key, name in names.items() if name == kind] for kind in ("wall", "floor", "ceiling")}
+
+    def probability(kind):
+        ids = [key for key, name in names.items() if name.split(",")[0].strip() == kind]
+        if not ids:
+            return np.zeros(image.shape[:2], dtype=np.float32)
+        return (scores[ids].sum(0) / total).cpu().numpy()
+
+    probs = {kind: probability(kind) for kind in ("wall", "floor", "ceiling")}
+    height, width = image.shape[:2]
     masks, quality = [], []
-    for surface in surfaces:
-        wanted = ids.get(str(surface.get("type", "")), [])
-        mask = np.isin(labels, wanted) if wanted else np.zeros(labels.shape, dtype=bool)
-        # Semantic classes only say "wall"; the existing calibrated polygon
-        # separates wall faces. Intersecting them prevents one wall raster from
-        # leaking across a corner into its neighbour.
-        poly = surface.get("poly") or surface.get("quad") or []
-        if isinstance(poly, list) and len(poly) >= 3:
-            region_image = Image.new("1", (image.shape[1], image.shape[0]))
-            points = [(float(point[0]) * image.shape[1], float(point[1]) * image.shape[0]) for point in poly]
-            ImageDraw.Draw(region_image).polygon(points, fill=1)
-            mask &= np.asarray(region_image, dtype=bool)
-        coverage = float(mask.mean())
-        accepted = bool(wanted and coverage >= 0.004)
-        masks.append({"w": image.shape[1], "h": image.shape[0], "data": encode(mask * 255)} if accepted else None)
+    for surface, region in zip(surfaces, assign_regions(width, height, surfaces)):
+        kind = str(surface.get("type", ""))
+        prob = probs.get(kind, np.zeros((height, width), dtype=np.float32))
+        alpha = np.clip((prob - 0.35) / 0.3, 0, 1) * region
+        coverage = float((alpha > 0.5).mean())
+        accepted = coverage >= 0.004
+        masks.append({"w": width, "h": height, "data": encode(np.round(alpha * 255))} if accepted else None)
         quality.append({"accepted": accepted, "confidence": round(min(0.96, coverage * 3.5), 3), "imageCoverage": round(coverage, 4), "confidenceKind": "coverage-heuristic"})
-    ceiling = np.isin(labels, ids["ceiling"])
-    return masks, quality, {"w": image.shape[1], "h": image.shape[0], "data": encode(ceiling * 255)}
+    ceiling = (probs["ceiling"] > 0.5) * 255
+    return masks, quality, {"w": width, "h": height, "data": encode(ceiling)}
 
 
 @app.get("/api/vision/health")
 def health():
-    return {"ok": True, "revision": REVISION, "loaded": predictor is not None, "cuda": torch.cuda.is_available()}
+    return {"ok": True, "revision": "sam2-local", "loaded": predictor is not None, "cuda": torch.cuda.is_available()}
 
 
 @app.post("/api/vision/analyze")
@@ -182,28 +209,19 @@ def analyze_locked(body: Analyze):
         guard = np.zeros((height, width), dtype=np.uint8)
         warnings = []
         prompts = []
-        for item in body.objects[:MAX_PROMPTS]:
+        for item in body.objects[:12]:
             box = item.get("bbox") or item.get("box")
             if isinstance(box, list) and len(box) == 4:
-                prompts.append({"label": str(item.get("label", "object"))[:35], "box": box, "score": float(item.get("score", item.get("confidence", 0)) or 0), "source": str(item.get("source", "client"))})
+                prompts.append({"label": str(item.get("label", "object"))[:35], "box": box, "score": float(item.get("score", item.get("confidence", 0)) or 0)})
         try:
             for detected in detected_object_prompts(image):
-                if not any(str(detected["label"]).lower() == str(existing["label"]).lower() and box_iou(detected["box"], existing["box"]) >= 0.95 for existing in prompts):
+                if not any(box_iou(detected["box"], existing["box"]) >= 0.68 for existing in prompts):
                     prompts.append(detected)
         except Exception as detector_error:
             warnings.append("grounding-dino: " + str(detector_error)[:100])
-        # Prefer named detections over generic CV blobs when the budget is full.
-        prompts.sort(key=lambda item: (
-            "cv" in str(item.get("source", "")).lower() or
-            "cv foreground" in str(item.get("label", "")).lower(),
-            -float(item.get("score", 0)),
-        ))
         accepted = []
         rejected = []
-        accepted_masks = []
-        duplicates = []
-        predict_calls = 0
-        for item in prompts[:MAX_PROMPTS]:
+        for item in prompts[:12]:
             # The browser uses `bbox`; retain `box` for direct API clients.
             box = item.get("bbox") or item.get("box")
             if not isinstance(box, list) or len(box) != 4:
@@ -212,7 +230,6 @@ def analyze_locked(body: Analyze):
             if not all(np.isfinite([x0, y0, x1, y1])) or not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
                 continue
             pixels = np.array([x0 * width, y0 * height, x1 * width, y1 * height], dtype=np.float32)
-            predict_calls += 1
             masks, scores, _ = model.predict(box=pixels, multimask_output=True)
             box_area = max(1, int((x1 - x0) * width * (y1 - y0) * height))
             label = str(item.get("label", "object")).lower()
@@ -234,21 +251,6 @@ def analyze_locked(body: Analyze):
                 rejected.append({"label": label[:35], "score": float(np.max(scores))})
                 continue
             index, mask = candidates[0]
-            # Only suppress near-identical same-label masks. Nested sink/vanity
-            # and faucet masks remain distinct; box overlap alone is insufficient.
-            duplicate = False
-            for previous_label, previous_mask in accepted_masks:
-                if previous_label != label:
-                    continue
-                intersection = int(np.logical_and(mask, previous_mask).sum())
-                union_area = int(np.logical_or(mask, previous_mask).sum())
-                if intersection / max(1, union_area) >= 0.98:
-                    duplicate = True
-                    break
-            if duplicate:
-                duplicates.append({"label": label, "reason": "same-label-mask-iou>=0.98"})
-                continue
-            accepted_masks.append((label, mask.copy()))
             guard[mask] = 255
             accepted.append({"label": str(item.get("label", "object"))[:35], "box": [x0, y0, x1, y1], "score": float(scores[index])})
         payload = {"w": width, "h": height, "data": encode(guard)}
@@ -257,7 +259,7 @@ def analyze_locked(body: Analyze):
             surface_masks, surface_quality, ceiling_mask = semantic_masks(image, body.surfaces)
         except Exception as semantic_error:
             warnings.append("semantic: " + str(semantic_error)[:100])
-        return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "stats": {"revision": REVISION, "promptLimit": MAX_PROMPTS, "skippedPrompts": max(0, len(prompts) - MAX_PROMPTS), "duplicateObjects": duplicates, "models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": predict_calls, "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
+        return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "stats": {"models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": min(len(prompts), 12), "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
     except HTTPException:
         raise
     except Exception as error:
@@ -267,9 +269,6 @@ def analyze_locked(body: Analyze):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8765)
-
-
-
 
 
 

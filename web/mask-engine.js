@@ -574,7 +574,7 @@
           (field[jy * gw + ix] * (1 - tx) + field[jy * gw + jx] * tx) * ty;
         const ratio = lum / Math.max(24, base);
 
-        return clamp(Math.pow(ratio, 0.85), 0.38, 1.85);
+        return clamp(Math.pow(ratio, 0.85), 0.55, 1.2);
       },
       spec(i) {
           const l = luminance(i);

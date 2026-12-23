@@ -998,28 +998,9 @@ function seedFromRaster(r, fallback) {
         return fallback;
     }
 }
-// One bounded pass at display resolution. No dilation or hole filling.
-function softenGuardEdge(alpha, w, h, photo) {
-    const out = new Uint8Array(alpha);
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-        const i = y * w + x, center = alpha[i];
-        let sum = 0, weight = 0, lo = center, hi = center;
-        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-            const j = i + dy * w + dx;
-            lo = Math.min(lo, alpha[j]); hi = Math.max(hi, alpha[j]);
-            let color = 0;
-            for (let c = 0; c < 3; c++) color += (photo[i * 4 + c] - photo[j * 4 + c]) ** 2;
-            const q = (dx === 0 && dy === 0 ? 4 : (dx === 0 || dy === 0 ? 2 : 1)) * Math.exp(-color / 1800);
-            sum += q * alpha[j]; weight += q;
-        }
-        if (hi - lo < 3) continue;
-        // Limit changes to 24/255; thin protected features retain their core.
-        out[i] = Math.round(clamp(center + clamp(sum / weight - center, -24, 24), 0, 255));
-    }
-    return out;
-}
 function guidedObjectCanvas(r) {
     if (!room?.custom || !r || !original) return rasterCanvas(r);
+    if (r.w === canvas.width && r.h === canvas.height) return rasterCanvas(r);
     if (room.cachedGuard?.source === r) return room.cachedGuard.canvas;
     try {
         let { w: mw, h: mh, data } = r,
@@ -1040,7 +1021,6 @@ function guidedObjectCanvas(r) {
             lc.getImageData(0, 0, mw, mh).data,
         );
         if (!alpha) return rasterCanvas(r);
-        alpha = softenGuardEdge(alpha, w, h, original.data);
         let out = makeCanvas(w, h),
             oc = out.getContext('2d'),
             pixels = oc.createImageData(w, h);
@@ -1220,6 +1200,26 @@ function hex(c) {
     ];
 }
 
+function buildMips(data, size) {
+    const levels = [{ data, size }];
+    while (size > 4) {
+        const n = size >> 1,
+            out = new Uint8ClampedArray(n * n * 4);
+        for (let y = 0; y < n; y++)
+            for (let x = 0; x < n; x++)
+                for (let c = 0; c < 4; c++) {
+                    const i = (2 * y * size + 2 * x) * 4 + c;
+                    out[(y * n + x) * 4 + c] =
+                        (data[i] +
+                            data[i + 4] +
+                            data[i + size * 4] +
+                            data[i + size * 4 + 4]) /
+                        4;
+                }
+        levels.push({ data: (data = out), size: (size = n) });
+    }
+    return levels;
+}
 function sampleTexture(t, u, v, ch, w = 256, h = 256) {
     const x = clamp(u, 0, 1) * (w - 1);
     const y = clamp(v, 0, 1) * (h - 1);
@@ -1255,7 +1255,9 @@ function render() {
         if (!set) continue;
         let p = getProduct(set.product);
         if (!p) continue;
-        const t = p.tex,
+        const mips =
+                p.mips ||
+                (p.mips = buildMips(p.tex, Math.sqrt(p.tex.length / 4))),
             cache = s.cache || (s.cache = newCache(s));
         if (!cache) continue;
         let tw = ((set.size[0] / 100) * set.scale) / 100,
@@ -1327,19 +1329,32 @@ function render() {
                 if (seed > 0.52) tx = 1 - fx;
                 if (seed > 0.77) ty = 1 - fy;
             }
-            let ti =
-                (clamp(Math.floor(ty * 255), 0, 255) * 256 +
-                    clamp(Math.floor(tx * 255), 0, 255)) *
-                4;
+            // Level mip mengikuti jumlah texel per piksel layar (anti-moire).
+            const texels = Math.max(fpX / tw, fpY / th) * mips[0].size,
+                mip =
+                    mips[
+                        clamp(
+                            Math.floor(Math.log2(Math.max(1, texels))),
+                            0,
+                            mips.length - 1,
+                        )
+                    ];
             let shade = cache.sh[k],
                 variation = p.custom ? 1 : 0.95 + seed * 0.1,
                 i = cache.ids[k],
                 a = cache.a[k] / 255;
             for (let ch = 0; ch < 3; ch++) {
                 let specular =
-                        cache.spec[k] * (p.finish === 'Polished' ? 0.85 : 0.55),
+                        cache.spec[k] * (p.finish === 'Polished' ? 0.25 : 0.1),
                     base = clamp(
-                        (sampleTexture(t, tx, ty, ch) *
+                        (sampleTexture(
+                            mip.data,
+                            tx,
+                            ty,
+                            ch,
+                            mip.size,
+                            mip.size,
+                        ) *
                             variation *
                             (1 - joint) +
                             gr[ch] * 0.93 * joint) *
@@ -1945,9 +1960,9 @@ $('tileFile').onchange = async (e) => {
     let url = URL.createObjectURL(f);
     try {
         let i = await loadImg(url),
-            c = makeCanvas(256, 256),
+            c = makeCanvas(1024, 1024),
             t = c.getContext('2d');
-        t.drawImage(i, 0, 0, 256, 256);
+        t.drawImage(i, 0, 0, 1024, 1024);
         let p = {
             id: localId(),
             name: f.name.replace(/\.[^.]+$/, ''),
@@ -1955,7 +1970,7 @@ $('tileFile').onchange = async (e) => {
             finish: 'Uploaded',
             size: [60, 60],
             custom: true,
-            tex: t.getImageData(0, 0, 256, 256).data,
+            tex: t.getImageData(0, 0, 1024, 1024).data,
             swatch: c,
         };
         products.unshift(p);
@@ -2226,6 +2241,7 @@ function installAnalysis(result, keep = true) {
         protect: result.guard ? [] : protectShapes(result.objects),
         objectRaster: result.guard || null,
     }));
+    room.serverMasks = null;
     room.objects = result.objects || [];
     room.baseObjects = result.objects || [];
     room.baseGuard = result.guard || null;
@@ -2612,12 +2628,11 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
                     );
             return out;
         };
-    const baseMask = read(room.baseGuard), localMask = read(localGuard), cloudMask = read(room.cloudGuard);
     let out = WSFusion.combine(
-            baseMask,
-            cloudMask,
+            read(room.baseGuard),
+            read(room.cloudGuard),
             read(room.cloudScope),
-            localMask,
+            read(localGuard),
             read(localScope),
             w,
             h,
@@ -2626,17 +2641,6 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
     if (ceiling)
         for (let i = 0; i < out.length; i++)
             out[i] = Math.max(out[i], ceiling[i]);
-    const baseExtra = new Uint8Array(w * h);
-    let extraPixels = 0;
-    for (let i = 0; i < baseExtra.length; i++) {
-        if (baseMask?.[i] > 127 && !(localMask?.[i] > 127) &&
-            !(cloudMask?.[i] > 127) && !(ceiling?.[i] > 127)) {
-            baseExtra[i] = 255; extraPixels++;
-        }
-    }
-    room.maskDebug = { w, h, layers: { base: baseMask, local: localMask,
-        sam: read(room.samGuard), cloud: cloudMask, ceiling, baseExtra, fused: out } };
-    console.log('[MASK REVIEW]', { revision: 'local-mask-review-2', baseExtraPixels: extraPixels });
     let fused = { w, h, data: WSMask.encode(out) };
     for (let s of room.surfaces) {
         s.protect = [];
@@ -2673,6 +2677,26 @@ function applyGeometry(v, ids) {
     syncAll();
     schedule();
 }
+// Bentuk bidang dari browser, tepi dari mask server.
+function refineWithServer(plane) {
+    const server = room.serverMasks?.[plane.type],
+        r = plane.raster;
+    if (!server || !r) return r || null;
+    const { w, h } = server,
+        grow = makeCanvas(w, h),
+        g = grow.getContext('2d', { willReadFrequently: true }),
+        src = rasterCanvas(r),
+        d = Math.max(2, Math.round(w / 100));
+    if (!src) return r;
+    for (const dx of [-d, 0, d])
+        for (const dy of [-d, 0, d]) g.drawImage(src, dx, dy, w, h);
+    const a = g.getImageData(0, 0, w, h).data,
+        b = atob(server.data),
+        out = new Uint8Array(w * h);
+    for (let i = 0; i < out.length; i++)
+        out[i] = Math.min(a[i * 4 + 3], b.charCodeAt(i));
+    return { w, h, data: WSMask.encode(out) };
+}
 function applyDiscoveredPlanes(planes, ids) {
     if (
         !room?.custom ||
@@ -2699,6 +2723,7 @@ function applyDiscoveredPlanes(planes, ids) {
                 (surfaceNames[s.type] || s.type) + ' ' + counters[s.type],
             meters: s.meters || (s.type === 'floor' ? [3.5, 3.5] : [3.2, 2.6]),
             holes: s.holes || [],
+            raster: refineWithServer(s),
             setting: s.type === 'wall' ? wallSetting : null,
             protect:
                 s.protect ||
@@ -2919,7 +2944,7 @@ async function refineSam2Guard(ticket, objects, ids, layer = 'sam') {
                 'image/jpeg',
                 0.96,
             ),
-            objects: objects.slice(0, 24),
+            objects: objects.slice(0, 12),
             surfaces: room.surfaces.map(
                 ({ type, poly, quad, meters, holes }) => ({
                     type,
@@ -3171,6 +3196,15 @@ async function runPro(ticket) {
                 v.authority,
             );
         // Surface masks are a separate confidence-gated channel (not object masks).
+        room.serverMasks = {};
+        room.surfaces.forEach((s, i) => {
+            const m = v.surfaceMasks?.[i];
+            if (m)
+                room.serverMasks[s.type] = mergeRaster(
+                    room.serverMasks[s.type],
+                    m,
+                );
+        });
         if (v.surfaceMasks?.length === room.surfaces.length)
             for (let i = 0; i < room.surfaces.length; i++) {
                 let s = room.surfaces[i],
@@ -3422,28 +3456,3 @@ window.debugPlanes = function () {
         })),
     );
 };
-
-// Download one opaque grayscale diagnostic image, without the room photograph.
-// Console: WSMaskDebug.download('baseExtra') or 'sam', 'local', 'ceiling', 'fused'.
-globalThis.WSMaskDebug = {
-    download(name = 'fused') {
-        const debug = room?.maskDebug, mask = debug?.layers?.[name];
-        if (!mask) throw new Error('Mask layer unavailable: ' + name);
-        const c = makeCanvas(debug.w, debug.h), context = c.getContext('2d');
-        const image = context.createImageData(debug.w, debug.h);
-        for (let i = 0; i < mask.length; i++) {
-            image.data[i * 4] = image.data[i * 4 + 1] = image.data[i * 4 + 2] = mask[i];
-            image.data[i * 4 + 3] = 255;
-        }
-        context.putImageData(image, 0, 0);
-        c.toBlob((blob) => {
-            if (!blob) return;
-            const url = URL.createObjectURL(blob), link = document.createElement('a');
-            link.href = url; link.download = 'mask-' + name + '.png'; link.click();
-            setTimeout(() => URL.revokeObjectURL(url), 10000);
-        }, 'image/png');
-    }
-};
-
-
-
