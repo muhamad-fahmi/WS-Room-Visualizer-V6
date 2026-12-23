@@ -329,6 +329,32 @@ function cleanPlanarMask(mask, w, h, kind) {
     return out;
 }
 
+function repairWallPlane(mask, ceilingMask, counterMask, w, h) {
+    const out = mask.slice();
+    const fallbackTop = Math.floor(h * 0.16);
+    for (let x = 0; x < w; x++) {
+        let ceilingBottom = -1;
+        for (let y = 0; y < Math.floor(h * 0.48); y++)
+            if (ceilingMask[y * w + x]) ceilingBottom = y;
+
+        let wallBottom = -1;
+        for (let y = h - 1; y >= Math.floor(h * 0.5); y--)
+            if (mask[y * w + x]) {
+                wallBottom = y;
+                break;
+            }
+        if (wallBottom < 0) continue;
+
+        const top = ceilingBottom >= 0 ? ceilingBottom + 1 : fallbackTop;
+        if (wallBottom - top < h * 0.22) continue;
+        for (let y = top; y <= wallBottom; y++) {
+            const i = y * w + x;
+            if (!ceilingMask[i] && !counterMask[i]) out[i] = 255;
+        }
+    }
+    return out;
+}
+
 /**
  * Lengkapi area lantai HANYA di zona bawah (y > 58% tinggi foto)
  */
@@ -497,14 +523,25 @@ onmessage = async (e) => {
         stats.depth = !!depth;
         if (cancelled.has(taskId)) return;
 
-        const cleanWallMask = cleanPlanarMask(trimCeilingFromWallMask(
-            sem.wallMask,
+        const cleanWallMask = repairWallPlane(
+            cleanPlanarMask(
+                trimCeilingFromWallMask(
+                    sem.wallMask,
+                    sem.guardMask,
+                    depth,
+                    rgba,
+                    w,
+                    h,
+                ),
+                w,
+                h,
+                'wall',
+            ),
             sem.guardMask,
-            depth,
-            rgba,
+            sem.counterMask,
             w,
             h,
-        ), w, h, 'wall');
+        );
 
         const cleanFloorMask = cleanPlanarMask(
             completeFloorBelowWalls(
