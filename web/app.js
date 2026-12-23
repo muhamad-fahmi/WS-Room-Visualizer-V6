@@ -998,9 +998,28 @@ function seedFromRaster(r, fallback) {
         return fallback;
     }
 }
+// One bounded pass at display resolution. No dilation or hole filling.
+function softenGuardEdge(alpha, w, h, photo) {
+    const out = new Uint8Array(alpha);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x, center = alpha[i];
+        let sum = 0, weight = 0, lo = center, hi = center;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const j = i + dy * w + dx;
+            lo = Math.min(lo, alpha[j]); hi = Math.max(hi, alpha[j]);
+            let color = 0;
+            for (let c = 0; c < 3; c++) color += (photo[i * 4 + c] - photo[j * 4 + c]) ** 2;
+            const q = (dx === 0 && dy === 0 ? 4 : (dx === 0 || dy === 0 ? 2 : 1)) * Math.exp(-color / 1800);
+            sum += q * alpha[j]; weight += q;
+        }
+        if (hi - lo < 3) continue;
+        // Limit changes to 24/255; thin protected features retain their core.
+        out[i] = Math.round(clamp(center + clamp(sum / weight - center, -24, 24), 0, 255));
+    }
+    return out;
+}
 function guidedObjectCanvas(r) {
     if (!room?.custom || !r || !original) return rasterCanvas(r);
-    if (r.w === canvas.width && r.h === canvas.height) return rasterCanvas(r);
     if (room.cachedGuard?.source === r) return room.cachedGuard.canvas;
     try {
         let { w: mw, h: mh, data } = r,
@@ -1021,6 +1040,7 @@ function guidedObjectCanvas(r) {
             lc.getImageData(0, 0, mw, mh).data,
         );
         if (!alpha) return rasterCanvas(r);
+        alpha = softenGuardEdge(alpha, w, h, original.data);
         let out = makeCanvas(w, h),
             oc = out.getContext('2d'),
             pixels = oc.createImageData(w, h);
@@ -2592,11 +2612,12 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
                     );
             return out;
         };
+    const baseMask = read(room.baseGuard), localMask = read(localGuard), cloudMask = read(room.cloudGuard);
     let out = WSFusion.combine(
-            read(room.baseGuard),
-            read(room.cloudGuard),
+            baseMask,
+            cloudMask,
             read(room.cloudScope),
-            read(localGuard),
+            localMask,
             read(localScope),
             w,
             h,
@@ -2605,6 +2626,17 @@ function setGuard(objects, guard, ids, layer = 'local', authority = null) {
     if (ceiling)
         for (let i = 0; i < out.length; i++)
             out[i] = Math.max(out[i], ceiling[i]);
+    const baseExtra = new Uint8Array(w * h);
+    let extraPixels = 0;
+    for (let i = 0; i < baseExtra.length; i++) {
+        if (baseMask?.[i] > 127 && !(localMask?.[i] > 127) &&
+            !(cloudMask?.[i] > 127) && !(ceiling?.[i] > 127)) {
+            baseExtra[i] = 255; extraPixels++;
+        }
+    }
+    room.maskDebug = { w, h, layers: { base: baseMask, local: localMask,
+        sam: read(room.samGuard), cloud: cloudMask, ceiling, baseExtra, fused: out } };
+    console.log('[MASK REVIEW]', { revision: 'local-mask-review-2', baseExtraPixels: extraPixels });
     let fused = { w, h, data: WSMask.encode(out) };
     for (let s of room.surfaces) {
         s.protect = [];
@@ -2887,7 +2919,7 @@ async function refineSam2Guard(ticket, objects, ids, layer = 'sam') {
                 'image/jpeg',
                 0.96,
             ),
-            objects: objects.slice(0, 12),
+            objects: objects.slice(0, 24),
             surfaces: room.surfaces.map(
                 ({ type, poly, quad, meters, holes }) => ({
                     type,
@@ -3390,3 +3422,28 @@ window.debugPlanes = function () {
         })),
     );
 };
+
+// Download one opaque grayscale diagnostic image, without the room photograph.
+// Console: WSMaskDebug.download('baseExtra') or 'sam', 'local', 'ceiling', 'fused'.
+globalThis.WSMaskDebug = {
+    download(name = 'fused') {
+        const debug = room?.maskDebug, mask = debug?.layers?.[name];
+        if (!mask) throw new Error('Mask layer unavailable: ' + name);
+        const c = makeCanvas(debug.w, debug.h), context = c.getContext('2d');
+        const image = context.createImageData(debug.w, debug.h);
+        for (let i = 0; i < mask.length; i++) {
+            image.data[i * 4] = image.data[i * 4 + 1] = image.data[i * 4 + 2] = mask[i];
+            image.data[i * 4 + 3] = 255;
+        }
+        context.putImageData(image, 0, 0);
+        c.toBlob((blob) => {
+            if (!blob) return;
+            const url = URL.createObjectURL(blob), link = document.createElement('a');
+            link.href = url; link.download = 'mask-' + name + '.png'; link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+        }, 'image/png');
+    }
+};
+
+
+

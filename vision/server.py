@@ -21,6 +21,8 @@ detector_model = None
 device = None
 analysis_lock = threading.Lock()
 checkpoint_name = None
+REVISION = "local-mask-review-2"
+MAX_PROMPTS = 24
 
 
 class Analyze(BaseModel):
@@ -90,7 +92,7 @@ def box_iou(a: list[float], b: list[float]):
 
 def detected_object_prompts(image: np.ndarray):
     processor, model = load_detector()
-    queries = ["mirror", "bathroom sink", "countertop", "faucet", "door", "door frame", "window", "cabinet", "toilet", "furniture"]
+    queries = ["mirror", "bathroom sink", "countertop", "faucet", "door", "door frame", "window", "cabinet", "bathroom vanity", "vanity cabinet", "sink cabinet", "toilet", "furniture"]
     pil = Image.fromarray(image)
     inputs = processor(images=pil, text=". ".join(queries) + ".", return_tensors="pt")
     inputs = {key: value.to(device) if hasattr(value, "to") else value for key, value in inputs.items()}
@@ -121,7 +123,7 @@ def detected_object_prompts(image: np.ndarray):
         if labels is None:
             labels = result.get("labels")
         label = labels[index] if labels is not None and isinstance(labels[index], str) else "object"
-        prompts.append({"label": str(label)[:35], "box": normalized, "score": float(result["scores"][index])})
+        prompts.append({"label": str(label)[:35], "box": normalized, "score": float(result["scores"][index]), "source": "grounding-dino"})
     return prompts
 
 
@@ -163,7 +165,7 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict]):
 
 @app.get("/api/vision/health")
 def health():
-    return {"ok": True, "revision": "sam2-local", "loaded": predictor is not None, "cuda": torch.cuda.is_available()}
+    return {"ok": True, "revision": REVISION, "loaded": predictor is not None, "cuda": torch.cuda.is_available()}
 
 
 @app.post("/api/vision/analyze")
@@ -180,19 +182,28 @@ def analyze_locked(body: Analyze):
         guard = np.zeros((height, width), dtype=np.uint8)
         warnings = []
         prompts = []
-        for item in body.objects[:12]:
+        for item in body.objects[:MAX_PROMPTS]:
             box = item.get("bbox") or item.get("box")
             if isinstance(box, list) and len(box) == 4:
-                prompts.append({"label": str(item.get("label", "object"))[:35], "box": box, "score": float(item.get("score", item.get("confidence", 0)) or 0)})
+                prompts.append({"label": str(item.get("label", "object"))[:35], "box": box, "score": float(item.get("score", item.get("confidence", 0)) or 0), "source": str(item.get("source", "client"))})
         try:
             for detected in detected_object_prompts(image):
-                if not any(box_iou(detected["box"], existing["box"]) >= 0.68 for existing in prompts):
+                if not any(str(detected["label"]).lower() == str(existing["label"]).lower() and box_iou(detected["box"], existing["box"]) >= 0.95 for existing in prompts):
                     prompts.append(detected)
         except Exception as detector_error:
             warnings.append("grounding-dino: " + str(detector_error)[:100])
+        # Prefer named detections over generic CV blobs when the budget is full.
+        prompts.sort(key=lambda item: (
+            "cv" in str(item.get("source", "")).lower() or
+            "cv foreground" in str(item.get("label", "")).lower(),
+            -float(item.get("score", 0)),
+        ))
         accepted = []
         rejected = []
-        for item in prompts[:12]:
+        accepted_masks = []
+        duplicates = []
+        predict_calls = 0
+        for item in prompts[:MAX_PROMPTS]:
             # The browser uses `bbox`; retain `box` for direct API clients.
             box = item.get("bbox") or item.get("box")
             if not isinstance(box, list) or len(box) != 4:
@@ -201,6 +212,7 @@ def analyze_locked(body: Analyze):
             if not all(np.isfinite([x0, y0, x1, y1])) or not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
                 continue
             pixels = np.array([x0 * width, y0 * height, x1 * width, y1 * height], dtype=np.float32)
+            predict_calls += 1
             masks, scores, _ = model.predict(box=pixels, multimask_output=True)
             box_area = max(1, int((x1 - x0) * width * (y1 - y0) * height))
             label = str(item.get("label", "object")).lower()
@@ -222,6 +234,21 @@ def analyze_locked(body: Analyze):
                 rejected.append({"label": label[:35], "score": float(np.max(scores))})
                 continue
             index, mask = candidates[0]
+            # Only suppress near-identical same-label masks. Nested sink/vanity
+            # and faucet masks remain distinct; box overlap alone is insufficient.
+            duplicate = False
+            for previous_label, previous_mask in accepted_masks:
+                if previous_label != label:
+                    continue
+                intersection = int(np.logical_and(mask, previous_mask).sum())
+                union_area = int(np.logical_or(mask, previous_mask).sum())
+                if intersection / max(1, union_area) >= 0.98:
+                    duplicate = True
+                    break
+            if duplicate:
+                duplicates.append({"label": label, "reason": "same-label-mask-iou>=0.98"})
+                continue
+            accepted_masks.append((label, mask.copy()))
             guard[mask] = 255
             accepted.append({"label": str(item.get("label", "object"))[:35], "box": [x0, y0, x1, y1], "score": float(scores[index])})
         payload = {"w": width, "h": height, "data": encode(guard)}
@@ -230,7 +257,7 @@ def analyze_locked(body: Analyze):
             surface_masks, surface_quality, ceiling_mask = semantic_masks(image, body.surfaces)
         except Exception as semantic_error:
             warnings.append("semantic: " + str(semantic_error)[:100])
-        return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "stats": {"models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": min(len(prompts), 12), "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
+        return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "stats": {"revision": REVISION, "promptLimit": MAX_PROMPTS, "skippedPrompts": max(0, len(prompts) - MAX_PROMPTS), "duplicateObjects": duplicates, "models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": predict_calls, "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
     except HTTPException:
         raise
     except Exception as error:
@@ -240,6 +267,9 @@ def analyze_locked(body: Analyze):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8765)
+
+
+
 
 
 
