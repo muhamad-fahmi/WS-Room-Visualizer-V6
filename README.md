@@ -38,7 +38,7 @@ Use `npm run vision` for the sidecar after the virtual environment has been
 created. It explicitly uses `.venv` so globally installed Python packages do
 not override the tested dependency set.
 
-There are no Node dependencies to install. Open **http://127.0.0.1:4173**.
+There are no Node dependencies to install. Open **http://127.0.0.1:4174**.
 Upload a room image; the default **Local Vision Pro** engine automatically
 tries the loopback sidecar on port 8765. Open **Detail AI** to see the actual
 models that completed, object contours accepted, pixels removed/added,

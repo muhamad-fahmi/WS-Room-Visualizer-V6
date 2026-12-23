@@ -7,8 +7,8 @@ const mime = {
   ".css": "text/css; charset=utf-8",
   ".webp": "image/webp",
 };
-const port = Number(process.env.PORT || 4173),
-  host = "127.0.0.1";
+const port = Number(process.env.PORT || 4174),
+    host = '127.0.0.1';
 const env = {
   WS_LOCAL_PREVIEW: "1",
   CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
@@ -28,6 +28,16 @@ const server = http.createServer(async (req, res) => {
     if (origin && origin !== u.origin && origin !== "http://localhost:" + port)
       return send(res, 403, { ok: false, error: "Origin rejected" });
     if (u.pathname.startsWith("/api/")) {
+      if (u.pathname.startsWith("/api/vision/")) {
+        const vision = await fetch("http://127.0.0.1:8765" + u.pathname, {
+          method: req.method,
+          headers: { "content-type": req.headers["content-type"] || "application/json" },
+          ...(!["GET", "HEAD"].includes(req.method) ? { body: req, duplex: "half" } : {}),
+        });
+        res.writeHead(vision.status, Object.fromEntries(vision.headers));
+        res.end(Buffer.from(await vision.arrayBuffer()));
+        return;
+      }
       let worker = (await import("../dist/server/index.js")).default;
       const request = new Request(u.href, {
         method: req.method,

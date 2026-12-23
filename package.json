@@ -6,7 +6,7 @@
     "build": "node scripts/build-worker.mjs",
     "test": "npm run build && node scripts/check-worker.mjs && node scripts/check-mask.mjs && node scripts/check-refine.mjs && node scripts/check-v6.mjs && node scripts/check-scene-graph.mjs",
     "dev": "npm run build && node --env-file-if-exists=.env scripts/dev.mjs",
-    "vision": "node -e \"console.error('Local Vision is browser-based JavaScript; run npm run dev.'); process.exit(1)\"",
+    "vision": ".\\.venv\\Scripts\\python.exe vision\\server.py",
     "format": "prettier --write \"**/*.{js,mjs,html,css,json,ts,tsx}\""
   },
   "version": "7.0.0",

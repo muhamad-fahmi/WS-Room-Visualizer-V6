@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import worker from "../dist/server/index.js";
-const base = "http://127.0.0.1:4173",
-  env = { WS_LOCAL_PREVIEW: "1" };
+const base = 'http://127.0.0.1:4174',
+    env = { WS_LOCAL_PREVIEW: '1' };
 const root = await worker.fetch(new Request(base + "/"), env);
 assert.equal(root.status, 200);
 assert.match(await root.text(), /WS Room Visualizer/);

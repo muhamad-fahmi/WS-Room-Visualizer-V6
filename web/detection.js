@@ -456,7 +456,7 @@
         area(poly) / (box[2] - box[0]) / (box[3] - box[1]) > 0.2
           ? poly
           : null;
-      objects.push({ label: o.label.slice(0, 35), box, poly: validPoly });
+      objects.push({ label: o.label.slice(0, 35), box, poly: validPoly, confidence: clamp(Number(o.confidence) || 0.5, 0, 1) });
     }
     for (let s of response.surfaces.slice(0, 12)) {
       if (
@@ -512,7 +512,7 @@
           ? s.layout
           : "straight",
         rotation: [0, 90, 180, 270].includes(s.rotation) ? s.rotation : 0,
-        confidence: "estimate",
+        confidence: clamp(Number(s.confidence) || 0.5, 0, 1),
         source: "cloudflare",
       });
     }
