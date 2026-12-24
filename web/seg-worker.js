@@ -2,7 +2,7 @@
 import './mask-engine.js?v=5';
 import './refine-engine.js?v=5';
 import './fusion-engine.js?v=5';
-import './geometry-engine.js?v=5';
+import './geometry-engine.js?v=8';
 import { VisionRuntime } from './vision-runtime.js?v=5';
 
 const M = globalThis.WSMask;
@@ -685,7 +685,7 @@ onmessage = async (e) => {
         return;
     }
 
-    const { id, image, objects: inputObjects = [] } = e.data;
+    const { id, image, objects: inputObjects = [], serverWall } = e.data;
     taskId = id;
     cloudHints = [];
 
@@ -786,6 +786,11 @@ onmessage = async (e) => {
             }
             if (cleanFloorMask[i]) cleanWallMask[i] = 0;
         }
+        if (serverWall?.data && serverWall.w > 0 && serverWall.h > 0) {
+            const bytes = Uint8Array.from(atob(serverWall.data), (c) => c.charCodeAt(0));
+            if (bytes.length === serverWall.w * serverWall.h)
+                cleanWallMask.set(resizeMaskNearest(bytes, serverWall.w, serverWall.h, w, h));
+        }
 
         const trimmedWallMask = new Uint8Array(cleanWallMask);
         console.table({
@@ -825,12 +830,14 @@ onmessage = async (e) => {
             buildSurfaceObject(cleanWallMask, w, h, 'wall', 'Wall 1/1'),
         );
 
+        const wallEdges = globalThis.WSGeometry.wallEdgeCandidates(rgba, cleanWallMask, w, h);
         const splitResult = globalThis.WSGeometry.splitWalls(
             surfaces,
             depth,
             w,
             h,
             lines,
+            wallEdges,
         );
         const discoveredSurfaces = splitResult.surfaces;
         console.log('[WS Geometry Debug]', {
@@ -871,6 +878,7 @@ onmessage = async (e) => {
         stats.wallFaces = discoveredSurfaces.filter(
             (s) => s.type === 'wall',
         ).length;
+        stats.wallBoundaries = wallEdges.map((x) => +(x / w).toFixed(3));
 
         console.log('[WORKER] Sending planes', taskId);
 

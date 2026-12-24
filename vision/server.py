@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy import ndimage
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFilter
@@ -142,12 +143,11 @@ def assign_regions(width: int, height: int, surfaces: list[dict]):
             region = Image.new("1", (width, height))
             points = [(float(p[0]) * width, float(p[1]) * height) for p in poly]
             ImageDraw.Draw(region).polygon(points, fill=1)
-            owner[(owner < 0) & np.asarray(region, dtype=bool)] = i
             centers.append(float(np.mean([p[0] for p in points])))
         # Pixels outside all polygons go to the horizontally nearest surface.
         nearest = np.abs(np.arange(width)[:, None] - np.array(centers)[None, :]).argmin(1)
         fallback = np.broadcast_to(np.array(members)[nearest], owner.shape)
-        owner = np.where(owner < 0, fallback, owner)
+        owner = fallback
         for i in members:
             regions[i] = owner == i
     return regions
@@ -168,15 +168,56 @@ def close_holes(mask: np.ndarray):
     return np.array(Image.fromarray(mask).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5)))
 
 
-def filter_instances(guard: np.ndarray, instances: list, wall: np.ndarray):
+def floor_envelope(floor: np.ndarray):
+    height, width = floor.shape
+    strong = floor > 0.5
+    top = np.full(width, height, dtype=np.int32)
+    for x in range(width):
+        ys = np.flatnonzero(strong[:, x])
+        if len(ys) >= height * 0.04:
+            top[x] = ys[0]
+    known = np.flatnonzero(top < height)
+    for left, right in zip(known[:-1], known[1:]):
+        if 1 < right - left <= width * 0.55 and abs(int(top[left]) - int(top[right])) < height * 0.12:
+            top[left + 1:right] = np.linspace(top[left], top[right], right - left + 1)[1:-1].astype(np.int32)
+    radius = max(3, width // 40)
+    envelope = np.zeros_like(strong)
+    for x in range(width):
+        nearby = top[max(0, x - radius):min(width, x + radius + 1)]
+        nearby = nearby[nearby < height]
+        if len(nearby) >= radius:
+            y = int(np.percentile(nearby, 75))
+            envelope[y:, x] = True
+    return envelope
+
+
+def filter_instances(guard: np.ndarray, instances: list, wall: np.ndarray, floor: np.ndarray | None = None,
+                     door: np.ndarray | None = None, fixture_probs: dict | None = None):
     """Rebuild the guard without mirror/window masks that actually cover the wall around them."""
     keep = np.zeros_like(guard)
+    floor_area = floor_envelope(floor) if floor is not None else None
     for label, mask in instances:
-        broad = any(word in label for word in ("mirror", "window", "cabinet", "furniture", "vanity"))
+        if not mask.any():
+            continue
+        broad = any(word in label for word in ("mirror", "window", "cabinet", "furniture", "vanity", "door frame"))
         limit = 0.6 if any(word in label for word in ("mirror", "window")) else 0.8
-        if broad and float((wall[mask] > 0.5).mean()) > limit:
+        fixture = any(word in label for word in ("toilet", "sink", "faucet", "tap", "bath"))
+        fixture_support = None
+        if fixture_probs is not None and fixture:
+            evidence = [value for name, value in fixture_probs.items() if name in label]
+            if evidence:
+                fixture_support = float((np.maximum.reduce(evidence)[mask] > 0.15).mean())
+        fixture_supported = fixture and (fixture_support is None or fixture_support > 0.05)
+        if floor is not None and broad and not fixture_supported and float((floor[mask] > 0.5).mean()) > 0.5:
+            print(f"Mask '{label}' dibuang: sebagian besar ternyata lantai")
+            continue
+        door_label = "door" in label
+        door_supported = door_label and (door is None or float((door[mask] > 0.15).mean()) > 0.05)
+        if broad and not door_supported and float((wall[mask] > 0.5).mean()) > (0.6 if door_label else limit):
             print(f"Mask '{label}' dibuang: sebagian besar ternyata dinding")
             continue
+        if floor_area is not None and "window" in label:
+            mask = mask & ~floor_area
         keep[mask] = 255
     guard[:] = close_holes(keep)
 
@@ -200,13 +241,57 @@ def snap_edges(image: np.ndarray, alpha: np.ndarray, guard: np.ndarray, blocked:
     near_object = grow(guard, 2 * r) > 0
     a = np.where(near_object & ~blocked, grow(a8, 2 * r), a8) / 255.0
     # Guided filter: move the remaining boundaries onto edges visible in the photo.
-    gray = image.astype(np.float64).mean(axis=2) / 255.0
+    # Pre-blur so marble veins and noise do not drag the outline around.
+    gray = box_mean(image.astype(np.float64).mean(axis=2) / 255.0, 2)
     mg, ma = box_mean(gray, r), box_mean(a, r)
-    slope = (box_mean(gray * a, r) - mg * ma) / (box_mean(gray * gray, r) - mg * mg + 1e-4)
-    out = box_mean(slope, r) * gray + box_mean(ma - slope * mg, r)
+    slope = (box_mean(gray * a, r) - mg * ma) / (box_mean(gray * gray, r) - mg * mg + 3e-3)
+    out = box_mean(box_mean(slope, r) * gray + box_mean(ma - slope * mg, r), r // 3 + 1)
     # Keep about one pixel of anti-aliasing, then cut objects out exactly.
     soft = np.clip(box_mean((guard > 0).astype(np.float64), 1) * 1.5, 0, 1)
     return np.clip((out - 0.5) * 3 + 0.5, 0, 1) * (1 - soft) * (guard == 0)
+
+
+def architectural_alpha(prob: np.ndarray, kind: str, region: np.ndarray, other: np.ndarray,
+                        things: np.ndarray, guard: np.ndarray):
+    """Keep weak, continuous architectural evidence while rejecting competing planes and objects."""
+    start, span = (0.18, 0.26) if kind == "wall" else (0.27, 0.28)
+    competing_plane = other > np.maximum(prob + 0.04, 0.30)
+    object_pixel = (things > np.maximum(prob + 0.05, 0.30)) | (guard > 0)
+    valid = region & ~competing_plane & ~object_pixel
+    alpha = np.zeros_like(prob, dtype=np.float32)
+    alpha[valid] = np.clip((prob[valid] - start) / span, 0, 1)
+    return alpha, ~valid
+
+
+def clean_wall_alpha(alpha: np.ndarray, blocked: np.ndarray):
+    binary = alpha > 0.5
+    labels, count = ndimage.label(binary)
+    if count:
+        sizes = np.bincount(labels.ravel())
+        sizes[0] = 0
+        minimum = max(12, int(binary.size * 0.00015), int(sizes.max() * 0.012))
+        binary = (sizes[labels] >= minimum) & (labels != 0)
+    smooth = ndimage.median_filter(binary, size=3)
+    feather = ndimage.gaussian_filter(smooth.astype(np.float32), sigma=0.8)
+    return np.where(~blocked, np.clip((feather - 0.08) / 0.84, 0, 1), 0).astype(np.float32)
+
+
+# ADE20K classes that must never be tiled over, even where no box detector finds them.
+THINGS = ("countertop", "counter", "sink", "toilet", "cabinet", "mirror", "bathtub", "television receiver",
+          "poster", "signboard", "towel", "sofa", "bed", "table", "chair", "windowpane", "curtain")
+
+
+def enhance(image: np.ndarray):
+    """Lift dark or flat photos before the models see them; normal photos pass through unchanged."""
+    out = image.astype(np.float32)
+    low, high = np.percentile(out.mean(axis=2), (1, 99))
+    if 10 < high - low < 170:
+        out = np.clip((out - low) * (255 / (high - low)), 0, 255)
+    mean = float(out.mean())
+    if 2 < mean < 90:
+        gamma = max(0.5, float(np.log(110 / 255) / np.log(mean / 255)))
+        out = 255 * (out / 255) ** gamma
+    return out.astype(np.uint8)
 
 
 def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, instances: list):
@@ -235,22 +320,45 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, i
 
     probs = {kind: probability(kind) for kind in ("wall", "floor", "ceiling")}
     height, width = image.shape[:2]
-    filter_instances(guard, instances, probs["wall"])
-    masks, quality = [], []
+    door_available = any(name.split(",")[0].strip() == "door" for name in names.values())
+    door = probability("door") if door_available else None
+    fixture_probs = {name: probability(name) for name in ("toilet", "sink", "bathtub")
+                     if any(value.split(",")[0].strip() == name for value in names.values())}
+    filter_instances(guard, instances, probs["wall"], probs["floor"], door, fixture_probs)
+    things = np.zeros(image.shape[:2], dtype=np.float32)
+    reflection = np.zeros(image.shape[:2], dtype=bool)
+    floor_area = floor_envelope(probs["floor"])
+    for label, mask in instances:
+        if "window" in label:
+            reflection |= mask & floor_area & (guard == 0)
+    for key, value in names.items():
+        if value.split(",")[0].strip() in THINGS:
+            score = (scores[key] / total).cpu().numpy()
+            if value.split(",")[0].strip() in ("windowpane", "mirror"):
+                score = np.where(reflection, 0, score)
+            things = np.maximum(things, score)
+    masks, quality, full_masks = [], [], {}
+    for kind in {str(surface.get("type", "")) for surface in surfaces}:
+        prob_here = probs.get(kind, np.zeros((height, width), dtype=np.float32))
+        other = np.maximum.reduce([p for name, p in probs.items() if name != kind])
+        if kind == "floor":
+            prob_here = np.where(reflection, np.maximum(prob_here, 0.7), prob_here)
+            other = np.where(reflection, 0, other)
+        alpha, blocked = architectural_alpha(prob_here, kind, np.ones((height, width), dtype=bool), other, things, guard)
+        alpha = snap_edges(image, alpha, guard, blocked) * ~blocked
+        if kind == "wall":
+            alpha = clean_wall_alpha(alpha, blocked)
+        full_masks[kind] = alpha
     for surface, region in zip(surfaces, assign_regions(width, height, surfaces)):
         kind = str(surface.get("type", ""))
         prob = probs.get(kind, np.zeros((height, width), dtype=np.float32))
-        others = [p for name, p in probs.items() if name != kind]
-        # Grow only where this class beats the other surfaces, so wall and floor never trade places.
-        prob_here = probs.get(kind, np.zeros((height, width), dtype=np.float32))
-        other = np.maximum.reduce(others)
-        blocked = (prob_here <= other) | (prob_here < 0.08)
-        alpha = snap_edges(image, np.clip((prob - 0.35) / 0.3, 0, 1) * region, guard, blocked)
-        alpha = alpha * ~((other > prob_here) & (other > 0.3))
+        prob_here = prob
+        alpha = full_masks[kind] * region
+        print(f"{kind}: {float((alpha > 0.5).mean()):.1%} foto (model: {float((prob_here > 0.5).mean()):.1%}, tertutup objek: {float(((prob_here > 0.5) & (guard > 0)).mean()):.1%})")
         coverage = float((alpha > 0.5).mean())
         save_debug(image, f"surface_{len(masks):02d}_{kind}", alpha > 0.5)
         save_debug(image, f"semantic_{len(masks):02d}_{kind}", prob > 0.5)
-        accepted = coverage >= 0.004
+        accepted = coverage >= (0.0001 if kind == "wall" else 0.004)
         masks.append({"w": width, "h": height, "data": encode(np.round(alpha * 255))} if accepted else None)
         quality.append({"accepted": accepted, "confidence": round(min(0.96, coverage * 3.5), 3), "imageCoverage": round(coverage, 4), "confidenceKind": "coverage-heuristic"})
     ceiling = (probs["ceiling"] > 0.5) * 255
@@ -271,6 +379,8 @@ def analyze_locked(body: Analyze):
     try:
         image = decode_image(body.image)
         model = load_predictor()
+        if os.getenv("WS_ENHANCE") == "1":
+            image = enhance(image)
         model.set_image(image)
         for old in (Path(__file__).parent / "reports").glob("*.jpg"):
             old.unlink()
@@ -283,6 +393,8 @@ def analyze_locked(body: Analyze):
         except Exception as detector_error:
             warnings.append("grounding-dino: " + str(detector_error)[:100])
         for item in body.objects[:12]:
+            if str(item.get("label", "")).lower().startswith("cv"):
+                continue  # tebakan heuristik browser sering menelan lantai atau dinding
             box = item.get("bbox") or item.get("box")
             if isinstance(box, list) and len(box) == 4 and not any(box_iou(box, p["box"]) >= 0.68 for p in prompts):
                 prompts.append({"label": str(item.get("label", "object"))[:35], "box": box, "score": float(item.get("score", item.get("confidence", 0)) or 0)})

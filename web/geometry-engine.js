@@ -521,10 +521,90 @@
      * Memecah dinding menjadi K face (Dinding 1/3, 2/3, 3/3) menggunakan
      * perubahan Surface Normal X + Snapping ke garis vertikal Hough.
      */
-    function splitWalls(surfaces, depth, w, h, segments = []) {
-        if (!depth || depth.length !== w * h)
+    function wallEdgeCandidates(rgba, mask, w, h) {
+        if (!rgba || !mask || rgba.length !== w * h * 4 || mask.length !== w * h) return [];
+        const top = new Int32Array(w).fill(-1), score = new Float32Array(w);
+        for (let x = 0; x < w; x++)
+            for (let y = 0; y < h; y++)
+                if (mask[y * w + x] > 128) { top[x] = y; break; }
+        const span = Math.max(4, Math.round(w * 0.025));
+        for (let x = span + 3; x < w - span - 3; x++) {
+            if (top[x] < 0 || top[x - span] < 0 || top[x + span] < 0) continue;
+            const bend = Math.abs(top[x - span] + top[x + span] - 2 * top[x]);
+            let sum = 0, count = 0;
+            for (let y = top[x] + 3; y < Math.min(h - 1, top[x] + h * 0.2); y += 2) {
+                if (!mask[y * w + x - 3] || !mask[y * w + x + 3]) continue;
+                const a = (y * w + x - 2) * 4, b = (y * w + x + 2) * 4;
+                sum += Math.abs((rgba[a] + rgba[a + 1] + rgba[a + 2]) - (rgba[b] + rgba[b + 1] + rgba[b + 2])) / 3;
+                count++;
+            }
+            if (count < h * 0.025) continue;
+            const edge = sum / count;
+            if (edge >= 12 || (edge >= 4 && bend >= h * 0.006))
+                score[x] = Math.min(edge, 45) + Math.min(15, bend * 1.5);
+        }
+        const candidates = [];
+        for (let x = 1; x < w - 1; x++)
+            if (score[x] && score[x] >= score[x - 1] && score[x] >= score[x + 1])
+                candidates.push({ x, score: score[x] });
+        candidates.sort((a, b) => b.score - a.score);
+        const cuts = [];
+        for (const candidate of candidates) {
+            if (cuts.every((x) => Math.abs(x - candidate.x) >= w * 0.09)) cuts.push(candidate.x);
+            if (cuts.length === 2) break;
+        }
+        return cuts.sort((a, b) => a - b);
+    }
+
+    function calibrateCeilingPerspective(faces, w, h) {
+        if (!faces.length) return false;
+        const slopes = faces.map((face) => {
+            const q = face.quad, dx = q[1][0] - q[0][0];
+            return dx > 0.01 ? (q[1][1] - q[0][1]) / dx : 0;
+        });
+        const principal = faces.reduce((best, face, i) =>
+            Math.abs(slopes[i]) > 0.08 && face.quad[1][0] - face.quad[0][0] > best.width
+                ? { index: i, width: face.quad[1][0] - face.quad[0][0] }
+                : best, { index: -1, width: 0 }).index;
+        if (principal < 0) return false;
+        const q = faces[principal].quad, slope = slopes[principal], horizon = 0.5;
+        const vx = q[0][0] + (horizon - q[0][1]) / slope;
+        if (!Number.isFinite(vx) || Math.abs(vx) > 8) return false;
+        let start = principal, end = principal;
+        const matches = (i) => Math.sign(slopes[i]) === Math.sign(slope) &&
+            Math.abs(slopes[i] - slope) < Math.max(0.2, Math.abs(slope) * 0.6);
+        while (start > 0 && matches(start - 1) && Math.abs(faces[start - 1].quad[1][0] - faces[start].quad[0][0]) < 0.02) start--;
+        while (end + 1 < faces.length && matches(end + 1) && Math.abs(faces[end].quad[1][0] - faces[end + 1].quad[0][0]) < 0.02) end++;
+        const firstX = faces[start].quad[0][0], lastX = faces[end].quad[1][0];
+        if (vx >= firstX - 0.05 && vx <= lastX + 0.05) return false;
+        const fromRight = vx > lastX;
+        let anchor = fromRight ? faces[end].quad[2].slice() : faces[start].quad[3].slice();
+        const proposed = [];
+        for (let i = fromRight ? end : start; fromRight ? i >= start : i <= end; i += fromRight ? -1 : 1) {
+            const face = faces[i], quad = face.quad;
+            const nearX = fromRight ? quad[0][0] : quad[1][0];
+            const y = horizon + (anchor[1] - horizon) * (nearX - vx) / (anchor[0] - vx);
+            const minY = (fromRight ? quad[0][1] : quad[1][1]) + 0.12;
+            if (!Number.isFinite(y) || y < minY || y > 1.4) return false;
+            const far = anchor.slice(), near = [nearX, y];
+            proposed.push({ face, left: fromRight ? near : far, right: fromRight ? far : near });
+            anchor = near;
+        }
+        for (const item of proposed) {
+            item.face.quad[2] = item.right;
+            item.face.quad[3] = item.left;
+            const quad = item.face.quad, height = item.face.meters?.[1] || 2.6;
+            const projectedHeight = ((quad[3][1] - quad[0][1]) + (quad[2][1] - quad[1][1])) / 2;
+            const width = height * (quad[1][0] - quad[0][0]) * w / h / Math.max(0.08, projectedHeight);
+            item.face.meters = [clamp(width, 0.25, 8), height];
+        }
+        return true;
+    }
+
+    function splitWalls(surfaces, depth, w, h, segments = [], wallEdges = []) {
+        if ((!depth || depth.length !== w * h) && !wallEdges.length)
             return { applied: false, surfaces };
-        const normals = normalField(depth, w, h),
+        const normals = depth && depth.length === w * h ? normalField(depth, w, h) : new Float32Array(w * h * 3),
             next = [];
         let split = 0;
 
@@ -569,7 +649,7 @@
             // 2. Perbesar jarak minimal antar-sudut (14% lebar gambar) & bandingkan kiri vs kanan (win)
             const minGap = Math.round(w * 0.14);
             const win = Math.max(8, Math.round(w * 0.03));
-            const candidates = [];
+            const candidates = wallEdges.map((x) => ({ x, score: 100 }));
 
             for (let x = minGap; x < w - minGap; x++) {
                 const leftNx = avg[x - win];
@@ -619,7 +699,7 @@
                     cuts.every((existing) => Math.abs(existing - c.x) > minGap)
                 ) {
                     let snappedX = c.x / w;
-                    for (const s of segments) {
+                    for (const s of c.score === 100 ? [] : segments) {
                         const dx = Math.abs(s[2] - s[0]),
                             dy = Math.abs(s[3] - s[1]),
                             mid = (s[0] + s[2]) * 0.5;
@@ -703,6 +783,19 @@
                 continue;
             }
 
+            for (let i = 0; i + 1 < faceList.length; i++) {
+                const left = faceList[i].quad, right = faceList[i + 1].quad;
+                if (Math.abs(left[1][0] - right[0][0]) > 0.02) continue;
+                const seamX = (left[1][0] + right[0][0]) / 2;
+                const top = (left[1][1] + right[0][1]) / 2;
+                const bottom = Math.max(left[2][1], right[3][1]);
+                left[1] = [seamX, top]; right[0] = [seamX, top];
+                left[2] = [seamX, bottom]; right[3] = [seamX, bottom];
+            }
+            calibrateCeilingPerspective(faceList, w, h);
+            for (const face of faceList)
+                face.poly = face.quad.map((p) => p.map((v) => clamp(v, 0, 1)));
+
             split++;
             faceList.forEach((f, idx) => {
                 f.name = `Wall ${idx + 1}/${faceList.length}`;
@@ -771,6 +864,8 @@
         sceneGraph,
         normalField,
         splitWalls,
+        wallEdgeCandidates,
+        calibrateCeilingPerspective,
     };
 })(globalThis);
 

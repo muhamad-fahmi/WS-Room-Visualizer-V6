@@ -993,7 +993,16 @@ function seedFromRaster(r, fallback) {
                 x += i * a;
                 y += j * a;
             }
-        return total ? [x / total / w, y / total / h] : fallback;
+        if (!total) return fallback;
+        const cx = x / total, cy = y / total;
+        let best = null, distance = Infinity;
+        for (let j = 0; j < h; j += 2)
+            for (let i = 0; i < w; i += 2) {
+                if (bytes.charCodeAt(j * w + i) < 180) continue;
+                const d = (i - cx) ** 2 + (j - cy) ** 2;
+                if (d < distance) { distance = d; best = [i / w, j / h]; }
+            }
+        return best || fallback;
     } catch {
         return fallback;
     }
@@ -1188,8 +1197,8 @@ function newCache(s) {
             der[k * 4 + 1] = (mat[1] - u * mat[7]) / den / h;
             der[k * 4 + 2] = (mat[3] - v * mat[6]) / den / w;
             der[k * 4 + 3] = (mat[4] - v * mat[7]) / den / h;
-            sh[k] = illum.at(x, y);
-            spec[k] = illum.spec(i);
+            sh[k] = s.type === 'floor' ? 1 : illum.at(x, y);
+            spec[k] = s.type === 'floor' ? 0 : illum.spec(i);
             k++;
         }
     return {
@@ -2713,6 +2722,33 @@ function refineWithServer(plane, planes) {
             out[y * w + x] = data.charCodeAt(y * w + x);
     return { w, h, data: WSMask.encode(out) };
 }
+// Ganti tepi atas yang bergerigi dengan garis lurus hasil deteksi pojok.
+function snapCeiling(wallData, found) {
+    const { w, h, edges, walls } = found,
+        guard = room.serverGuard?.w === w ? atob(room.serverGuard.data) : null,
+        wall = Uint8Array.from(wallData, (c) => c.charCodeAt(0)),
+        ceiling = new Uint8Array(w * h),
+        tol = Math.round(h * 0.015);
+    walls.forEach((v, i) => {
+        const [[ax, ay], [bx, by]] = v.quad;
+        for (let x = Math.round(edges[i]); x < Math.round(edges[i + 1]); x++) {
+            const line = (ay + ((by - ay) * ((x + 0.5) / w - ax)) / (bx - ax)) * h;
+            let near = false;
+            for (let y = Math.max(0, Math.floor(line)); y < Math.min(h, line + 2 * tol); y++)
+                near ||= wall[y * w + x] > 127;
+            for (let y = 0; y < Math.min(h, line + tol); y++) {
+                const k = y * w + x,
+                    below = clamp(y + 1 - line, 0, 1); // anti-alias satu piksel
+                ceiling[k] = Math.round(255 * (1 - below));
+                if (below < 1) wall[k] = Math.round(wall[k] * below);
+                if (near && below > 0 && !(guard && guard.charCodeAt(k) > 127))
+                    wall[k] = Math.round(255 * below);
+            }
+        }
+    });
+    room.ceilingGuard = { w, h, data: WSMask.encode(ceiling) };
+    return wall;
+}
 // Dinding dan lantai dibangun dari pojok hasil garis ceiling; null = pakai bidang browser.
 function planesFromCorners(planes) {
     const wall = room.serverMasks?.wall,
@@ -2734,7 +2770,7 @@ function planesFromCorners(planes) {
     if (!found || !wall || wall.w !== found.w || wall.h !== found.h)
         return null;
     const { w, h, edges, walls } = found,
-        data = atob(wall.data),
+        data = snapCeiling(atob(wall.data), found),
         walled = walls.map((v, i) => {
             const out = new Uint8Array(w * h);
             for (let y = 0; y < h; y++)
@@ -2743,7 +2779,7 @@ function planesFromCorners(planes) {
                     x < Math.round(edges[i + 1]);
                     x++
                 )
-                    out[y * w + x] = data.charCodeAt(y * w + x);
+                    out[y * w + x] = data[y * w + x];
             const poly = v.quad.map((p) => p.map((n) => clamp(n, 0, 1)));
             return {
                 id: 'wall-face-' + (i + 1),
@@ -2810,8 +2846,14 @@ function applyDiscoveredPlanes(planes, ids) {
         activeId = currentSurface()?.id;
     const counters = {};
 
-    room.surfaces = (planesFromCorners(planes) || planes).map((s) => {
+    const cornerPlanes = planesFromCorners(planes),
+        wallCount = (items) => items.filter((s) => s.type === 'wall').length,
+        chosenPlanes = cornerPlanes && wallCount(cornerPlanes) > wallCount(planes)
+            ? cornerPlanes
+            : planes;
+    const discovered = chosenPlanes.map((s) => {
         counters[s.type] = (counters[s.type] || 0) + 1;
+        const raster = s.cornersApplied ? s.raster : refineWithServer(s, chosenPlanes);
         return {
             ...s,
             id: s.id || localId(),
@@ -2820,7 +2862,9 @@ function applyDiscoveredPlanes(planes, ids) {
                 (surfaceNames[s.type] || s.type) + ' ' + counters[s.type],
             meters: s.meters || (s.type === 'floor' ? [3.5, 3.5] : [3.2, 2.6]),
             holes: s.holes || [],
-            raster: s.cornersApplied ? s.raster : refineWithServer(s, planes),
+            raster,
+            seed: seedFromRaster(raster, s.seed),
+            requiresCalibration: raster ? false : s.requiresCalibration,
             setting: s.type === 'wall' ? wallSetting : null,
             protect:
                 s.protect ||
@@ -2830,6 +2874,20 @@ function applyDiscoveredPlanes(planes, ids) {
             cache: null,
         };
     });
+    const coverage = (s) => {
+        if (!s.raster) return null;
+        const bytes = atob(s.raster.data);
+        let count = 0;
+        for (let i = 0; i < bytes.length; i++) if (bytes.charCodeAt(i) > 127) count++;
+        return count / bytes.length;
+    };
+    const largestWall = Math.max(0, ...discovered.filter((s) => s.type === 'wall').map((s) => coverage(s) || 0));
+    room.surfaces = discovered.filter((s) => {
+        if (s.type !== 'wall' || !s.raster || !largestWall) return true;
+        return coverage(s) >= Math.max(0.0001, largestWall * 0.005);
+    });
+    const walls = room.surfaces.filter((s) => s.type === 'wall');
+    walls.forEach((s, i) => { s.name = `Wall ${i + 1}/${walls.length}`; });
 
     selected = Math.max(
         0,
@@ -2887,7 +2945,7 @@ function runSam(ticket) {
         true,
         cloudState === 'failed' ? 'error' : '',
     );
-    const w = (segWorker = new Worker('seg-worker.js?v=17', {
+    const w = (segWorker = new Worker('seg-worker.js?v=20', {
         type: 'module',
     }));
 
@@ -3027,7 +3085,7 @@ function runSam(ticket) {
     prepareSmallImage(roomImage, 900).toBlob(
         (blob) => {
             if (blob && ticket === roomTicket && w === segWorker)
-                w.postMessage({ id: ticket, image: blob, surfaces, objects });
+                w.postMessage({ id: ticket, image: blob, surfaces, objects, serverWall: room.serverMasks?.wall || null });
         },
         'image/jpeg',
         0.96,
@@ -3554,3 +3612,64 @@ window.debugPlanes = function () {
         })),
     );
 };
+
+// Tombol "Atur pojok" atau Alt+klik: pindahkan pojok dinding terdekat ke titik itu.
+let pickingCorner = false;
+function moveCorner(x) {
+    const walls = (room?.surfaces || [])
+        .filter((s) => s.type === 'wall' && s.quad?.length === 4)
+        .sort((a, b) => a.quad[0][0] + a.quad[1][0] - b.quad[0][0] - b.quad[1][0]);
+    if (walls.length < 2) return false;
+    const edges = walls.slice(1).map((w, i) => (walls[i].quad[1][0] + w.quad[0][0]) / 2),
+        k = edges.reduce((best, e, i) => (Math.abs(e - x) < Math.abs(edges[best] - x) ? i : best), 0),
+        // Titik pada garis a-b di posisi x.
+        at = (a, b, px) => [px, a[1] + ((b[1] - a[1]) * (px - a[0])) / (b[0] - a[0] || 1e-6)],
+        L = walls[k].quad.map((p) => [...p]),
+        R = walls[k + 1].quad.map((p) => [...p]);
+    if (x <= L[0][0] + 0.02 || x >= R[1][0] - 0.02) return false;
+    [L[1], L[2]] = [at(L[0], L[1], x), at(L[3], L[2], x)];
+    [R[0], R[3]] = [at(R[0], R[1], x), at(R[3], R[2], x)];
+    edges[k] = x;
+    const all =
+        room.serverMasks?.wall || walls.reduce((m, s) => mergeRaster(m, s.raster), null);
+    walls[k].quad = L;
+    walls[k + 1].quad = R;
+    walls.forEach((s, i) => {
+        if (i === k || i === k + 1) s.poly = s.quad.map((p) => p.map((n) => clamp(n, 0, 1)));
+        if (all) {
+            const { w, h } = all,
+                data = atob(all.data),
+                out = new Uint8Array(w * h),
+                x0 = i ? Math.round(edges[i - 1] * w) : 0,
+                x1 = i < edges.length ? Math.round(edges[i] * w) : w;
+            for (let y = 0; y < h; y++)
+                for (let px = x0; px < x1; px++) out[y * w + px] = data.charCodeAt(y * w + px);
+            s.raster = { w, h, data: WSMask.encode(out) };
+        }
+        s.seed = WSDetection.bestSeed(s.poly, [], 'wall');
+        delete s.cache;
+    });
+    schedule();
+    renderHotspots();
+    return true;
+}
+$('canvasWrap').addEventListener(
+    'pointerdown',
+    (e) => {
+        if (!(e.altKey || pickingCorner) || editing) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const r = canvas.getBoundingClientRect();
+        pickingCorner = false;
+        toast(
+            moveCorner(clamp((e.clientX - r.left) / r.width, 0, 1))
+                ? 'Pojok dinding dipindahkan'
+                : 'Pojok tidak bisa dipindahkan ke titik itu',
+        );
+    },
+    true,
+);
+$('setCorner').addEventListener('click', () => {
+    pickingCorner = true;
+    toast('Klik tepat di garis pojok dinding pada foto');
+});
