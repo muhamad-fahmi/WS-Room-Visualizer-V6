@@ -2852,6 +2852,60 @@ function planesFromCorners(planes) {
         });
     return [...walled, ...floors];
 }
+// Wall faces follow the 3D planes, so the face buttons match the real walls.
+function applyGeometryFaces() {
+    const all = room?.serverMasks?.wall,
+        old = (room?.surfaces || []).filter((s) => s.type === 'wall');
+    if (!all || !old.length || !room.geometry3d) return false;
+    const bytes = (r) => Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0)),
+        { w, h } = all,
+        faces = WSGeometry3D.splitByPlane(bytes(all), w, h, room.geometry3d);
+    if (!faces.length) return false;
+    const before = old.map((s) =>
+            s.raster && s.raster.w === w && s.raster.h === h ? bytes(s.raster) : null,
+        ),
+        // The old face that shares the most pixels hands over its material.
+        match = (mask) => {
+            let best = 0,
+                score = -1;
+            before.forEach((m, i) => {
+                if (!m) return;
+                let n = 0;
+                for (let p = 0; p < mask.length; p++) if (mask[p] > 127 && m[p] > 127) n++;
+                if (n > score) [best, score] = [i, n];
+            });
+            return old[best];
+        },
+        current = currentSurface(),
+        walls = faces.map(({ mask, box: [x0, y0, x1, y1] }, i) => {
+            const source = match(mask),
+                quad = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                raster = { w, h, data: WSMask.encode(mask) };
+            return {
+                ...source,
+                id: 'wall-plane-' + (i + 1),
+                name: 'Wall ' + (i + 1) + '/' + faces.length,
+                poly: quad,
+                quad: quad.map((p) => [...p]),
+                holes: [],
+                raster,
+                seed: seedFromRaster(raster, [(x0 + x1) / 2, (y0 + y1) / 2]),
+                requiresCalibration: false,
+                manualPerspective: false,
+                cornersApplied: true,
+                cache: null,
+            };
+        });
+    const others = room.surfaces.filter((s) => s.type !== 'wall');
+    let next = others.indexOf(current);
+    if (current?.type === 'wall') {
+        const source = old.indexOf(current);
+        next = Math.max(0, walls.findIndex((s) => match(bytes(s.raster)) === old[source]));
+    } else next = walls.length + Math.max(0, next);
+    room.surfaces = [...walls, ...others];
+    selected = next;
+    return true;
+}
 function applyDiscoveredPlanes(planes, ids) {
     if (
         !room?.custom ||
@@ -2915,6 +2969,7 @@ function applyDiscoveredPlanes(planes, ids) {
         0,
         room.surfaces.findIndex((s) => s.id === activeId),
     );
+    applyGeometryFaces();
     syncAll();
     schedule();
     return true;
@@ -3401,6 +3456,7 @@ async function runPro(ticket) {
                 }
                 delete s.cache;
             }
+        applyGeometryFaces();
         lastLocalStats = {
             ...v.stats,
             geometry,

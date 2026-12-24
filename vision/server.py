@@ -279,7 +279,13 @@ def clean_wall_alpha(alpha: np.ndarray, blocked: np.ndarray):
         sizes = np.bincount(labels.ravel())
         sizes[0] = 0
         minimum = max(12, int(binary.size * 0.00005))
-        binary = (sizes[labels] >= minimum) & (labels != 0)
+        # Small pieces survive only beside a large wall area (slivers between objects);
+        # an isolated small blob, such as a ceiling vent, is dropped.
+        large = sizes >= max(minimum, int(sizes.max() * 0.012))
+        near = ndimage.distance_transform_edt(~large[labels]) <= max(6, binary.shape[1] // 80)
+        touching = np.zeros(count + 1, dtype=bool)
+        touching[np.unique(labels[near])] = True
+        binary = ((sizes >= minimum) & (large | touching))[labels] & (labels != 0)
     return contour_alpha(binary, blocked).astype(np.float32)
 
 

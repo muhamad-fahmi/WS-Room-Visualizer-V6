@@ -18,6 +18,15 @@ class MaskPostprocessingTests(unittest.TestCase):
         self.assertEqual(cleaned[80, 50], 0)
         self.assertTrue(np.any((cleaned > 0) & (cleaned < 1)))
 
+    def test_sliver_beside_wall_stays_and_distant_blob_goes(self):
+        alpha = np.zeros((400, 400), dtype=np.float32)
+        alpha[50:350, 20:200] = 1
+        alpha[100:140, 203:208] = 1  # sliver next to the wall
+        alpha[60:80, 300:330] = 1  # blob far away
+        cleaned = clean_wall_alpha(alpha, np.zeros_like(alpha, dtype=bool))
+        self.assertGreater(cleaned[120, 205], 0.5)
+        self.assertEqual(cleaned[70, 315], 0)
+
     def test_floor_reflection_misidentified_as_fixture_is_not_protected(self):
         floor = np.zeros((120, 100), dtype=np.float32)
         floor[70:, :] = 0.9
