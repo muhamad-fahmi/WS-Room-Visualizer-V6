@@ -44,6 +44,15 @@ class GeometryTests(unittest.TestCase):
         same = np.mean((labels[wall_pixels] == labels[owner == 1][0]) == (owner[wall_pixels] == 1))
         self.assertGreater(max(same, 1 - same), 0.98)
 
+    def test_corner_stays_straight_with_noisy_depth(self):
+        points, normals, k, owner, _ = synthetic_room()
+        points = points + np.random.default_rng(2).normal(0, 0.05, points.shape)
+        clean = synthetic_room()[1]
+        out = room_geometry(points, clean, np.ones(owner.shape, bool), k, owner == 0, owner > 0)
+        labels = np.frombuffer(base64.b64decode(out["labels"]["data"]), np.uint8).reshape(owner.shape)
+        rows = [r[o > 0] for r, o in zip(labels, owner) if (o > 0).any()]
+        self.assertTrue(all(np.count_nonzero(np.diff(r.astype(int))) <= 1 for r in rows))
+
     def test_trimap_keeps_object_core_protected(self):
         alpha = np.zeros((100, 160), np.float32)
         alpha[:, :80] = 1

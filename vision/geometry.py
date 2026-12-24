@@ -79,6 +79,37 @@ def plane_record(n, d, u, v, u0, v0):
     return {"n": n.tolist(), "d": float(d), "u": u.tolist(), "v": v.tolist(), "u0": float(u0), "v0": float(v0)}
 
 
+def wall_labels(points, valid, intrinsics, walls, wall_selected):
+    """Which wall each pixel shows. Borders are the lines where two fitted planes meet."""
+    height, width = valid.shape
+    fx, fy, cx, cy = intrinsics
+    ys, xs = np.mgrid[:height, :width]
+    rays = np.stack([((xs + 0.5) / width - cx) / fx, ((ys + 0.5) / height - cy) / fy, np.ones((height, width))], axis=2)
+
+    # From inside a room, a ray sees the first wall plane it hits.
+    distance = np.full((len(walls), height, width), np.inf)
+    for i, (n, d) in enumerate(walls):
+        facing = rays @ n
+        hit = facing < -1e-6
+        distance[i][hit] = d / facing[hit]
+    straight = distance.argmin(axis=0).astype(np.uint8)
+
+    # Per-pixel depth is noisy near corners; it only serves to check that rule.
+    safe = np.where(valid[..., None], points, 0)
+    nearest_plane = np.stack([np.abs(safe @ n - d) for n, d in walls]).argmin(axis=0).astype(np.uint8)
+    checked = wall_selected & valid
+    agreement = float((straight[checked] == nearest_plane[checked]).mean()) if checked.any() else 0.0
+    print(f"pojok: cocok {agreement:.0%} -> {'garis lurus' if agreement >= 0.8 else 'per piksel'}")
+    if agreement >= 0.8:
+        return straight
+
+    # Rooms with an outward corner or a column: keep the depth result, smoothed.
+    if not valid.all():
+        fill = ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        nearest_plane = nearest_plane[tuple(fill)]
+    return ndimage.median_filter(nearest_plane, size=max(5, width // 60) | 1)
+
+
 def room_geometry(points, normals, valid, intrinsics, floor_selected, wall_selected, seed=7):
     rng = np.random.default_rng(seed)
     height_px, width_px = valid.shape
@@ -94,7 +125,9 @@ def room_geometry(points, normals, valid, intrinsics, floor_selected, wall_selec
 
     p, ns, threshold = sample(points, normals, wall_selected & valid, rng)
     total, walls = len(p), []
-    while len(walls) < 4 and len(p) >= max(150, total * 0.06):
+    for _ in range(10):
+        if len(walls) >= 4 or len(p) < max(150, total * 0.06):
+            break
         inliers = ransac(p, ns, threshold, rng, up)
         if inliers is None or inliers.sum() < max(150, total * 0.06):
             break
@@ -106,7 +139,9 @@ def room_geometry(points, normals, valid, intrinsics, floor_selected, wall_selec
                 if n @ axis > np.cos(np.radians(8)):
                     n, d = axis, float(np.median(p[inliers] @ axis))
                     break
-        walls.append((n, d))
+        # Noisy depth can yield the same wall twice; keep only one copy.
+        if not any(n @ m > np.cos(np.radians(10)) and abs(d - e) < max(0.12, 4 * threshold) for m, e in walls):
+            walls.append((n, d))
         p, ns = p[~inliers], ns[~inliers]
     if not walls:
         return None
@@ -132,14 +167,7 @@ def room_geometry(points, normals, valid, intrinsics, floor_selected, wall_selec
         hit = next((h for h in (corner(ref, o, up, floor_height) for o in walls[1:]) if h is not None), None)
         floor_record = plane_record(up, floor_height, u, a, u @ hit if hit is not None else 0, ref[1])
 
-    # Every pixel gets the wall it lies closest to; invalid points copy their neighbour.
-    safe = np.where(valid[..., None], points, 0)
-    cost = np.stack([np.abs(safe @ n - d) for n, d in walls])
-    labels = cost.argmin(axis=0).astype(np.uint8)
-    if not valid.all():
-        nearest = ndimage.distance_transform_edt(~valid, return_distances=False, return_indices=True)
-        labels = labels[tuple(nearest)]
-    labels = ndimage.median_filter(labels, size=5)
+    labels = wall_labels(points, valid, intrinsics, walls, wall_selected)
 
     return {
         "intrinsics": intrinsics,
