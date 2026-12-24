@@ -92,7 +92,7 @@ def box_iou(a: list[float], b: list[float]):
 
 def detected_object_prompts(image: np.ndarray):
     processor, model = load_detector()
-    queries = ["mirror", "bathroom sink", "countertop", "faucet", "door", "door frame", "window", "cabinet", "toilet", "furniture", "vanity", "partition panel", "wall socket", "light switch"]
+    queries = ["mirror", "bathroom sink", "countertop", "faucet", "door", "door frame", "window", "cabinet", "toilet", "furniture", "vanity", "wall socket", "light switch"]
     pil = Image.fromarray(image)
     inputs = processor(images=pil, text=". ".join(queries) + ".", return_tensors="pt")
     inputs = {key: value.to(device) if hasattr(value, "to") else value for key, value in inputs.items()}
@@ -172,7 +172,9 @@ def filter_instances(guard: np.ndarray, instances: list, wall: np.ndarray):
     """Rebuild the guard without mirror/window masks that actually cover the wall around them."""
     keep = np.zeros_like(guard)
     for label, mask in instances:
-        if any(word in label for word in ("mirror", "window")) and float((wall[mask] > 0.5).mean()) > 0.6:
+        broad = any(word in label for word in ("mirror", "window", "cabinet", "furniture", "vanity"))
+        limit = 0.6 if any(word in label for word in ("mirror", "window")) else 0.8
+        if broad and float((wall[mask] > 0.5).mean()) > limit:
             print(f"Mask '{label}' dibuang: sebagian besar ternyata dinding")
             continue
         keep[mask] = 255
@@ -203,7 +205,8 @@ def snap_edges(image: np.ndarray, alpha: np.ndarray, guard: np.ndarray, blocked:
     slope = (box_mean(gray * a, r) - mg * ma) / (box_mean(gray * gray, r) - mg * mg + 1e-4)
     out = box_mean(slope, r) * gray + box_mean(ma - slope * mg, r)
     # Keep about one pixel of anti-aliasing, then cut objects out exactly.
-    return np.clip((out - 0.5) * 3 + 0.5, 0, 1) * (guard == 0)
+    soft = np.clip(box_mean((guard > 0).astype(np.float64), 1) * 1.5, 0, 1)
+    return np.clip((out - 0.5) * 3 + 0.5, 0, 1) * (1 - soft) * (guard == 0)
 
 
 def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, instances: list):
