@@ -2922,7 +2922,8 @@ function applyDiscoveredPlanes(planes, ids) {
         activeId = currentSurface()?.id;
     const counters = {};
 
-    const cornerPlanes = planesFromCorners(planes),
+    // With 3D planes the server already owns corners and edges.
+    const cornerPlanes = room.geometry3d ? null : planesFromCorners(planes),
         wallCount = (items) => items.filter((s) => s.type === 'wall').length,
         chosenPlanes = cornerPlanes && wallCount(cornerPlanes) > wallCount(planes)
             ? cornerPlanes

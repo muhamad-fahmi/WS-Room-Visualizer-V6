@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 import geometry
 import matting
+import straighten
 from surface_edges import contour_alpha
 
 app = FastAPI()
@@ -373,6 +374,10 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, i
     # Where matting found surface inside an object rim, the object guard has to give way.
     for alpha in matted:
         guard[:] = np.minimum(guard, np.round((1 - alpha) * 255).astype(np.uint8))
+    ceiling = (probs["ceiling"] > 0.5).astype(np.float32)
+    if "wall" in full_masks and "floor" in full_masks and os.getenv("WS_STRAIGHTEN", "1") != "0":
+        full_masks["wall"], full_masks["floor"], ceiling = straighten.straighten(
+            full_masks["wall"], full_masks["floor"], ceiling, guard)
     selections["floor"] = (probs["floor"] > 0.5) & (guard == 0)
     selections["wall"] = (probs["wall"] > 0.5) & (guard == 0)
     for surface, region in zip(surfaces, assign_regions(width, height, surfaces)):
@@ -387,7 +392,7 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, i
         accepted = coverage >= (0.0001 if kind == "wall" else 0.004)
         masks.append({"w": width, "h": height, "data": encode(np.round(alpha * 255))} if accepted else None)
         quality.append({"accepted": accepted, "confidence": round(min(0.96, coverage * 3.5), 3), "imageCoverage": round(coverage, 4), "confidenceKind": "coverage-heuristic"})
-    ceiling = (probs["ceiling"] > 0.5) * 255
+    ceiling = np.round(ceiling * 255)
     return masks, quality, {"w": width, "h": height, "data": encode(ceiling)}
 
 
