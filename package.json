@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build-worker.mjs",
-    "test": "npm run build && node scripts/check-worker.mjs && node scripts/check-mask.mjs && node scripts/check-refine.mjs && node scripts/check-v6.mjs && node scripts/check-scene-graph.mjs",
+    "test": "npm run build && node scripts/check-worker.mjs && node scripts/check-mask.mjs && node scripts/check-refine.mjs && node scripts/check-v6.mjs && node scripts/check-scene-graph.mjs && node scripts/check-geometry3d.mjs",
     "dev": "npm run build && node --env-file-if-exists=.env scripts/dev.mjs",
     "vision": ".\\.venv\\Scripts\\python.exe vision\\server.py",
     "format": "prettier --write \"**/*.{js,mjs,html,css,json,ts,tsx}\""

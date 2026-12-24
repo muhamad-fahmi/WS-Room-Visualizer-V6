@@ -1,0 +1,7 @@
+# MoGe-2 for metric room planes. Install AFTER requirements.txt, with --no-deps:
+#   pip install --no-deps -r vision/requirements-geometry.txt
+# (--no-deps keeps gradio etc. from upgrading huggingface_hub past what transformers 4.x allows.)
+# Pinned: the MoGe main branch is now version 3 with much heavier dependencies.
+moge @ git+https://github.com/microsoft/MoGe.git@b942f00bdc2a2a23ebb474fbe034d487e6dcceec
+utils3d @ git+https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183
+opencv-python-headless>=4.10

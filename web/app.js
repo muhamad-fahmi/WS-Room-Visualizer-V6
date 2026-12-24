@@ -1169,39 +1169,58 @@ function newCache(s) {
     let k = 0,
         illum = WSMask.maskedLighting(original.data, alpha, w, h);
 
-    const mat = homography(s.quad);
-    if (!mat) return null;
-    const side =
+    // Prefer the metric 3D plane; a manual 4-point calibration overrides it.
+    const planeAt = s.manualPerspective
+        ? null
+        : WSGeometry3D.picker(room.geometry3d, s.type);
+    const mat = planeAt ? null : homography(s.quad);
+    if (!planeAt && !mat) return null;
+    const side = mat && (
         Math.sign(
             (mat[6] * s.quad.reduce((t, p) => t + p[0], 0)) / 4 +
                 (mat[7] * s.quad.reduce((t, p) => t + p[1], 0)) / 4 +
                 1,
-        ) || 1;
+        ) || 1);
 
     for (let y = 0; y < h; y++)
         for (let x = 0; x < w; x++) {
             let i = (y * w + x) * 4;
             if (!alpha[i + 3]) continue;
             let nx = (x + 0.5) / w,
-                ny = (y + 0.5) / h,
-                den =
+                ny = (y + 0.5) / h;
+            ids[k] = i;
+            a[k] = alpha[i + 3];
+            if (planeAt) {
+                const plane = planeAt(nx, ny),
+                    K = room.geometry3d.intrinsics,
+                    here = WSGeometry3D.planeUV(plane, K, nx, ny),
+                    dx = WSGeometry3D.planeUV(plane, K, nx + 1 / w, ny),
+                    dy = WSGeometry3D.planeUV(plane, K, nx, ny + 1 / h);
+                if (!here || !dx || !dy) {
+                    uv[2 * k] = uv[2 * k + 1] = NaN; // skipped by render()
+                } else {
+                    uv.set(here, 2 * k);
+                    der.set([dx[0] - here[0], dy[0] - here[0], dx[1] - here[1], dy[1] - here[1]], 4 * k);
+                }
+            } else {
+                let den =
                     side *
                     Math.max(0.02, side * (mat[6] * nx + mat[7] * ny + 1));
-            ids[k] = i;
-            uv[2 * k] = (mat[0] * nx + mat[1] * ny + mat[2]) / den;
-            uv[2 * k + 1] = (mat[3] * nx + mat[4] * ny + mat[5]) / den;
-            a[k] = alpha[i + 3];
-            let u = uv[2 * k],
-                v = uv[2 * k + 1];
-            der[k * 4] = (mat[0] - u * mat[6]) / den / w;
-            der[k * 4 + 1] = (mat[1] - u * mat[7]) / den / h;
-            der[k * 4 + 2] = (mat[3] - v * mat[6]) / den / w;
-            der[k * 4 + 3] = (mat[4] - v * mat[7]) / den / h;
+                uv[2 * k] = (mat[0] * nx + mat[1] * ny + mat[2]) / den;
+                uv[2 * k + 1] = (mat[3] * nx + mat[4] * ny + mat[5]) / den;
+                let u = uv[2 * k],
+                    v = uv[2 * k + 1];
+                der[k * 4] = (mat[0] - u * mat[6]) / den / w;
+                der[k * 4 + 1] = (mat[1] - u * mat[7]) / den / h;
+                der[k * 4 + 2] = (mat[3] - v * mat[6]) / den / w;
+                der[k * 4 + 3] = (mat[4] - v * mat[7]) / den / h;
+            }
             sh[k] = s.type === 'floor' ? 1 : illum.at(x, y);
             spec[k] = s.type === 'floor' ? 0 : illum.spec(i);
             k++;
         }
     return {
+        metric: !!planeAt,
         ids: ids.subarray(0, k),
         uv: uv.subarray(0, k * 2),
         a: a.subarray(0, k),
@@ -1285,8 +1304,9 @@ function render() {
             si = Math.sin(ang),
             g = set.grout / 1000,
             gr = hex(set.groutColor),
-            mw = s.meters?.[0] ?? 3.2,
-            mh = s.meters?.[1] ?? 2.6;
+            // 3D coordinates are already metres.
+            mw = cache.metric ? 1 : (s.meters?.[0] ?? 3.2),
+            mh = cache.metric ? 1 : (s.meters?.[1] ?? 2.6);
         for (let k = 0; k < cache.ids.length; k++) {
             let u = cache.uv[k * 2] * mw,
                 v = cache.uv[k * 2 + 1] * mh;
@@ -1916,6 +1936,7 @@ function finish() {
         toast('Area terlindung ditambahkan.');
     } else {
         currentSurface().quad = deepCopy(points);
+        currentSurface().manualPerspective = true;
         delete currentSurface().cache;
         toast('Perspektif dikalibrasi.');
     }
@@ -2261,6 +2282,7 @@ function installAnalysis(result, keep = true) {
     }));
     room.serverMasks = null;
     room.serverGuard = null;
+    room.geometry3d = null;
     room.objects = result.objects || [];
     room.baseObjects = result.objects || [];
     room.baseGuard = result.guard || null;
@@ -3343,6 +3365,8 @@ async function runPro(ticket) {
         );
         if (v.ceilingMask) room.ceilingGuard = v.ceilingMask;
         room.serverGuard = v.guard || null;
+        room.geometry3d = v.geometry3d || null;
+        room.surfaces.forEach((s) => delete s.cache);
         if (v.guard)
             setGuard(
                 v.objects,

@@ -14,6 +14,10 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFilter
 
+import geometry
+import matting
+from surface_edges import contour_alpha
+
 app = FastAPI()
 MAX_PROMPTS = 32
 predictor = None
@@ -218,6 +222,11 @@ def filter_instances(guard: np.ndarray, instances: list, wall: np.ndarray, floor
             continue
         if floor_area is not None and "window" in label:
             mask = mask & ~floor_area
+        # An object mask must not swallow confident floor (seen with toilet and sink boxes).
+        # Mirrors and windows are excluded: floor seen "inside" them is a reflection.
+        if floor is not None and fixture_probs and not any(word in label for word in ("mirror", "window")):
+            evidence = np.maximum.reduce(list(fixture_probs.values()))
+            mask = mask & ~((floor > 0.7) & (evidence < 0.15))
         keep[mask] = 255
     guard[:] = close_holes(keep)
 
@@ -269,11 +278,9 @@ def clean_wall_alpha(alpha: np.ndarray, blocked: np.ndarray):
     if count:
         sizes = np.bincount(labels.ravel())
         sizes[0] = 0
-        minimum = max(12, int(binary.size * 0.00015), int(sizes.max() * 0.012))
+        minimum = max(12, int(binary.size * 0.00005))
         binary = (sizes[labels] >= minimum) & (labels != 0)
-    smooth = ndimage.median_filter(binary, size=3)
-    feather = ndimage.gaussian_filter(smooth.astype(np.float32), sigma=0.8)
-    return np.where(~blocked, np.clip((feather - 0.08) / 0.84, 0, 1), 0).astype(np.float32)
+    return contour_alpha(binary, blocked).astype(np.float32)
 
 
 # ADE20K classes that must never be tiled over, even where no box detector finds them.
@@ -294,7 +301,8 @@ def enhance(image: np.ndarray):
     return out.astype(np.uint8)
 
 
-def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, instances: list):
+def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, instances: list,
+                   warnings: list, selections: dict):
     """Soft architectural masks from a Mask2Former ADE20K model."""
     global semantic_processor, semantic_model
     if semantic_model is None:
@@ -337,7 +345,7 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, i
             if value.split(",")[0].strip() in ("windowpane", "mirror"):
                 score = np.where(reflection, 0, score)
             things = np.maximum(things, score)
-    masks, quality, full_masks = [], [], {}
+    masks, quality, full_masks, matted = [], [], {}, []
     for kind in {str(surface.get("type", "")) for surface in surfaces}:
         prob_here = probs.get(kind, np.zeros((height, width), dtype=np.float32))
         other = np.maximum.reduce([p for name, p in probs.items() if name != kind])
@@ -348,7 +356,19 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, i
         alpha = snap_edges(image, alpha, guard, blocked) * ~blocked
         if kind == "wall":
             alpha = clean_wall_alpha(alpha, blocked)
+        if os.getenv("WS_MATTING", "1") != "0" and kind in ("wall", "floor"):
+            try:
+                alpha = matting.refine(image, alpha, guard, device)
+                matted.append(alpha)
+            except Exception as matting_error:
+                traceback.print_exc()
+                warnings.append("matting: " + str(matting_error)[:100])
         full_masks[kind] = alpha
+    # Where matting found surface inside an object rim, the object guard has to give way.
+    for alpha in matted:
+        guard[:] = np.minimum(guard, np.round((1 - alpha) * 255).astype(np.uint8))
+    selections["floor"] = (probs["floor"] > 0.5) & (guard == 0)
+    selections["wall"] = (probs["wall"] > 0.5) & (guard == 0)
     for surface, region in zip(surfaces, assign_regions(width, height, surfaces)):
         kind = str(surface.get("type", ""))
         prob = probs.get(kind, np.zeros((height, width), dtype=np.float32))
@@ -437,13 +457,23 @@ def analyze_locked(body: Analyze):
             accepted.append({"label": str(item.get("label", "object"))[:35], "box": [x0, y0, x1, y1], "score": float(scores[index])})
         guard = close_holes(guard)
         surface_masks, surface_quality, ceiling_mask = [], [], None
+        selections, geometry3d = {}, None
         try:
-            surface_masks, surface_quality, ceiling_mask = semantic_masks(image, body.surfaces, guard, instances)
+            surface_masks, surface_quality, ceiling_mask = semantic_masks(image, body.surfaces, guard, instances, warnings, selections)
         except Exception as semantic_error:
             traceback.print_exc()
             warnings.append("semantic: " + str(semantic_error)[:100])
+        if selections and os.getenv("WS_GEOMETRY", "1") != "0":
+            try:
+                points, normals, valid, intrinsics = geometry.predict(image, device)
+                geometry3d = geometry.room_geometry(points, normals, valid, intrinsics, selections["floor"], selections["wall"])
+                print("geometry:", "gagal" if geometry3d is None else
+                      f"{len(geometry3d['walls'])} dinding, lantai={geometry3d['floor'] is not None}")
+            except Exception as geometry_error:
+                traceback.print_exc()
+                warnings.append("geometry: " + str(geometry_error)[:100])
         payload = {"w": width, "h": height, "data": encode(guard)}
-        return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "stats": {"models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": min(len(prompts), MAX_PROMPTS), "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
+        return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "geometry3d": geometry3d, "stats": {"models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": min(len(prompts), MAX_PROMPTS), "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
     except HTTPException:
         raise
     except Exception as error:
