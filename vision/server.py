@@ -375,11 +375,42 @@ def semantic_masks(image: np.ndarray, surfaces: list[dict], guard: np.ndarray, i
     for alpha in matted:
         guard[:] = np.minimum(guard, np.round((1 - alpha) * 255).astype(np.uint8))
     ceiling = (probs["ceiling"] > 0.5).astype(np.float32)
-    if "wall" in full_masks and "floor" in full_masks and os.getenv("WS_STRAIGHTEN", "1") != "0":
-        full_masks["wall"], full_masks["floor"], ceiling = straighten.straighten(
-            full_masks["wall"], full_masks["floor"], ceiling, guard)
     selections["floor"] = (probs["floor"] > 0.5) & (guard == 0)
     selections["wall"] = (probs["wall"] > 0.5) & (guard == 0)
+    # Fit the 3D planes first: edge straightening must know where one wall ends.
+    faces = None
+    if os.getenv("WS_GEOMETRY", "1") != "0":
+        try:
+            points, normals, valid, intrinsics = geometry.predict(image, device)
+            fitted = geometry.room_geometry(points, normals, valid, intrinsics, selections["floor"], selections["wall"])
+            selections["geometry3d"] = fitted
+            print("geometry:", "gagal" if fitted is None else
+                  f"{len(fitted['walls'])} dinding, lantai={fitted['floor'] is not None}")
+            if fitted is not None:
+                labels = fitted["labels"]
+                faces = np.frombuffer(base64.b64decode(labels["data"]), np.uint8).reshape(labels["h"], labels["w"])
+                if faces.shape != (height, width):
+                    faces = None
+        except Exception as geometry_error:
+            traceback.print_exc()
+            warnings.append("geometry: " + str(geometry_error)[:100])
+    if "wall" in full_masks and "floor" in full_masks and os.getenv("WS_DUMP") == "1":
+        # Exact straightening inputs, so the edges can be reproduced without the models.
+        folder = Path(__file__).parent / "reports"
+        folder.mkdir(exist_ok=True)
+        np.savez_compressed(
+            folder / f"straighten_{len(surfaces)}.npz", image=image, wall=full_masks["wall"],
+            floor=full_masks["floor"], ceiling=ceiling, guard=guard,
+            faces=faces if faces is not None else np.zeros(0, np.uint8))
+    if "wall" in full_masks and "floor" in full_masks and os.getenv("WS_STRAIGHTEN", "0") == "1":
+        full_masks["wall"], full_masks["floor"], ceiling = straighten.straighten(
+            full_masks["wall"], full_masks["floor"], ceiling, guard, faces=faces)
+    if "floor" in full_masks and "wall" in full_masks and os.getenv("WS_LEVEL_FLOOR", "1") != "0":
+        full_masks["floor"] = straighten.level_far_floor(full_masks["floor"], full_masks["wall"], guard)
+    # The browser subtracts this hard-edged ceiling mask from the walls. Where it
+    # overlaps the soft wall mask it bites a sawtooth into the edge, so the wall wins.
+    if "wall" in full_masks:
+        ceiling = np.where(full_masks["wall"] > 0.02, 0, ceiling).astype(np.float32)
     for surface, region in zip(surfaces, assign_regions(width, height, surfaces)):
         kind = str(surface.get("type", ""))
         prob = probs.get(kind, np.zeros((height, width), dtype=np.float32))
@@ -468,21 +499,13 @@ def analyze_locked(body: Analyze):
             accepted.append({"label": str(item.get("label", "object"))[:35], "box": [x0, y0, x1, y1], "score": float(scores[index])})
         guard = close_holes(guard)
         surface_masks, surface_quality, ceiling_mask = [], [], None
-        selections, geometry3d = {}, None
+        selections = {}
         try:
             surface_masks, surface_quality, ceiling_mask = semantic_masks(image, body.surfaces, guard, instances, warnings, selections)
         except Exception as semantic_error:
             traceback.print_exc()
             warnings.append("semantic: " + str(semantic_error)[:100])
-        if selections and os.getenv("WS_GEOMETRY", "1") != "0":
-            try:
-                points, normals, valid, intrinsics = geometry.predict(image, device)
-                geometry3d = geometry.room_geometry(points, normals, valid, intrinsics, selections["floor"], selections["wall"])
-                print("geometry:", "gagal" if geometry3d is None else
-                      f"{len(geometry3d['walls'])} dinding, lantai={geometry3d['floor'] is not None}")
-            except Exception as geometry_error:
-                traceback.print_exc()
-                warnings.append("geometry: " + str(geometry_error)[:100])
+        geometry3d = selections.get("geometry3d")
         payload = {"w": width, "h": height, "data": encode(guard)}
         return {"ok": True, "guard": payload, "authority": payload, "objects": accepted, "surfaceMasks": surface_masks, "surfaceQuality": surface_quality, "ceilingMask": ceiling_mask, "geometry3d": geometry3d, "stats": {"models": {"sam2": True, "groundingDino": not any(warning.startswith("grounding-dino:") for warning in warnings), "semantic": bool(surface_masks)}, "promptCount": len(prompts), "predictCalls": min(len(prompts), MAX_PROMPTS), "acceptedObjects": len(accepted), "rejectedObjects": rejected, "surfaceQuality": surface_quality, "input": {"width": width, "height": height, "device": device, "checkpoint": checkpoint_name}, "warnings": warnings}}
     except HTTPException:

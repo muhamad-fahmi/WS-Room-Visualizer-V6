@@ -34,5 +34,18 @@ class StraightenTests(unittest.TestCase):
         self.assertLess((self.wall + self.ceiling).max(), 1.001)
 
 
+class WallFaceTests(unittest.TestCase):
+    def test_line_stays_on_its_own_wall_plane(self):
+        h, w = 300, 420
+        y, x = np.mgrid[:h, :w]
+        corner = 320
+        top = 45 + 0.4 * np.minimum(x, corner)  # slanted wall, then a level face
+        wall = ((y >= top) & (y < 240) & (x < 360)).astype(np.float32)
+        result = straighten(wall, (y >= 240).astype(np.float32), (y < top).astype(np.float32),
+                            np.zeros((h, w), np.uint8), faces=(x >= corner).astype(np.uint8))[0]
+        face = np.s_[:220, corner + 3:357]
+        self.assertEqual(int((np.abs(result - wall)[face] > 0.5).sum()), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
