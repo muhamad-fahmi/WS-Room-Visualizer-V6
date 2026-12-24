@@ -566,6 +566,19 @@
   function planeArea(poly) {
     return Math.abs(area(poly));
   }
+  function usableRaster(surface) {
+    const r = surface.raster;
+    if (!r) return null;
+    try {
+      const data = atob(r.data);
+      if (!data.length || data.length !== r.w * r.h) return null;
+      // A solid full-frame placeholder cannot separate a partial wall from the floor.
+      if (planeArea(surface.poly) < 0.9 && /^\xff+$/.test(data)) return null;
+      return r;
+    } catch {
+      return null;
+    }
+  }
   function mergeCloudSurfaces(local, cloud) {
     if (!local?.surfaces?.length || !cloud?.surfaces?.length)
       return {
@@ -575,6 +588,7 @@
       };
     const surfaces = local.surfaces.map((s) => ({
       ...s,
+      raster: usableRaster(s),
       holes: (s.holes || []).map((h) => h.map((p) => p.slice())),
     }));
     const accepted = [],
@@ -625,7 +639,7 @@
         );
       if (
           semantic &&
-          !local.surfaces.some((s) => s.raster) &&
+          !surfaces.some((s) => s.raster) &&
           !same.length &&
           a >= 0.006 &&
           a <= 0.38 &&

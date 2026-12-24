@@ -1,6 +1,6 @@
 (function (g) {
     'use strict';
-    const VERSION = 'fusion-review-2';
+    const VERSION = 'fusion-contour-3';
     const validMask = (m, n) => m != null && m.length === n;
     const count = (m) => (m ? m.reduce((n, v) => n + (v > 127 ? 1 : 0), 0) : 0);
     function sizeOf(w, h) {
@@ -87,7 +87,7 @@
                 continue;
             }
             accepted++;
-            // Positive support only. A bounding box does not authorize deletion.
+            // Accumulate every accepted object before trimming any coarse pixels.
             for (let y = y0; y < y1; y++)
                 for (let x = x0; x < x1; x++) {
                     const i = y * w + x;
@@ -98,10 +98,45 @@
                     out[i] = Math.max(out[i], o.mask[i]);
                 }
         }
+        // Follow only connected coarse support near a validated contour. A box
+        // alone cannot clear a neighbouring object or a disconnected island.
+        let removed = 0;
+        if (accepted && basePixels) {
+            const queue = new Int32Array(size), seen = new Uint8Array(size);
+            let tail = 0;
+            const visit = (i) => {
+                if (seen[i] || base[i] <= 127) return;
+                seen[i] = 1;
+                queue[tail++] = i;
+            };
+            for (let seed = 0; seed < size; seed++) {
+                if (!exact[seed] || seen[seed] || base[seed] <= 127) continue;
+                tail = 0;
+                visit(seed);
+                let matched = 0;
+                for (let head = 0; head < tail; head++) {
+                    const i = queue[head];
+                    if (exact[i]) matched++;
+                    if (i % w) visit(i - 1);
+                    if (i % w < w - 1) visit(i + 1);
+                    if (i >= w) visit(i - w);
+                    if (i + w < size) visit(i + w);
+                }
+                // A small fixture embedded in a much larger guard cannot claim it.
+                if (matched < tail * 0.65) continue;
+                for (let j = 0; j < tail; j++) {
+                    const i = queue[j];
+                    if (exact[i]) continue;
+                    authority[i] = 255;
+                    out[i] = 0;
+                    removed++;
+                }
+            }
+        }
         const stats = {
             accepted,
             rejected,
-            removedPixels: 0,
+            removedPixels: removed,
             addedPixels: added,
             basePixels,
             exactPixels: count(exact),
@@ -116,7 +151,9 @@
             out = new Uint8Array(size);
         const b = validMask(base, size) ? base : null,
             c = validMask(cloud, size) ? cloud : null,
-            l = validMask(local, size) ? local : null;
+            l = validMask(local, size) ? local : null,
+            useLocal = l && validMask(localScope, size),
+            useCloud = c && validMask(scope, size);
         let baseOnlyPixels = 0,
             cloudOnlyPixels = 0,
             localOnlyPixels = 0;
@@ -124,7 +161,11 @@
             const bv = b?.[i] || 0,
                 cv = c?.[i] || 0,
                 lv = l?.[i] || 0;
-            out[i] = Math.max(bv, cv, lv);
+            out[i] = useLocal && localScope[i] > 127
+                ? lv
+                : useCloud && scope[i] > 127
+                  ? Math.max(cv, lv)
+                  : Math.max(bv, cv, lv);
             if (bv > 127 && cv <= 127 && lv <= 127) baseOnlyPixels++;
             if (cv > 127 && bv <= 127 && lv <= 127) cloudOnlyPixels++;
             if (lv > 127 && bv <= 127 && cv <= 127) localOnlyPixels++;
@@ -142,8 +183,8 @@
             baseOnlyPixels,
             cloudOnlyPixels,
             localOnlyPixels,
-            mode: 'positive-union',
-            scopeDeletesEnabled: false,
+            mode: 'scoped-contours',
+            scopeDeletesEnabled: !!(useLocal || useCloud),
         });
         return out;
     }

@@ -440,7 +440,7 @@
     const range =
         samples[Math.floor(samples.length * 0.95)] -
         samples[Math.floor(samples.length * 0.05)];
-    if (!Number.isFinite(range) || range <= 0) return out;
+    if (!Number.isFinite(range)) return out;
     const depthThreshold = range * 0.012,
         colorThreshold = 16;
     const validBoxes = boxes.filter(
@@ -482,7 +482,8 @@
                     )
                         support++;
                 }
-                if (support >= 2) {
+                // Flat depth maps can still extend a seed by two colour-matched pixels.
+                if (support >= (range === 0 ? 1 : 2)) {
                     out[i] = 255;
                     addedPixels++;
                 }
